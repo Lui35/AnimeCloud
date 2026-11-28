@@ -13,6 +13,7 @@ struct AnimeDetailView: View {
     @State private var isLoading = true
     @State private var selectedEpisode: Episode?
     @State private var showingDownloadSelection = false
+    @State private var deletingDownloads: Anime?
     @State private var navigationVisibility = ScrollAwareNavigationVisibility()
 
     var body: some View {
@@ -57,10 +58,12 @@ struct AnimeDetailView: View {
                     episodeIDs: Set(detail?.episodes.map(\.id) ?? []).union(
                         model.downloads.records.values.filter { $0.anime.id == anime.id }.map(\.id)
                     ),
-                    isToolbarItem: true
+                    isToolbarItem: true,
+                    onDeleteDownloads: model.downloads.records.values.contains { $0.anime.id == anime.id } ? { deletingDownloads = anime } : nil
                 )
             }
         }
+        .confirmAnimeDownloadRemoval($deletingDownloads, downloads: model.downloads)
         .task { await load() }
         .sheet(isPresented: $showingDownloadSelection) {
             DownloadSelectionView(downloads: model.downloads, library: library, anime: anime, catalog: detail?.episodes ?? [])
@@ -186,17 +189,19 @@ struct AnimePlaybackMenu: View {
     @ObservedObject var progress: PlaybackProgressStore
     let episodeIDs: Set<String>
     let isToolbarItem: Bool
+    let onDeleteDownloads: (() -> Void)?
     @AppStorage private var nextEpisodeLeadTime: Int
     @State private var confirmingClear = false
     @State private var confirmingRewatch = false
     @State private var editingTiming = false
 
-    init(anime: Anime, library: LibraryStore, progress: PlaybackProgressStore, episodeIDs: Set<String>, isToolbarItem: Bool = false) {
+    init(anime: Anime, library: LibraryStore, progress: PlaybackProgressStore, episodeIDs: Set<String>, isToolbarItem: Bool = false, onDeleteDownloads: (() -> Void)? = nil) {
         self.anime = anime
         self.library = library
         self.progress = progress
         self.episodeIDs = episodeIDs
         self.isToolbarItem = isToolbarItem
+        self.onDeleteDownloads = onDeleteDownloads
         _nextEpisodeLeadTime = AppStorage(wrappedValue: NextEpisodeTiming.defaultLeadTime, NextEpisodeTiming.storageKey(for: anime.id))
     }
 
@@ -214,6 +219,10 @@ struct AnimePlaybackMenu: View {
                 confirmingClear = true
             }
             .disabled(episodeIDs.isDisjoint(with: progress.entries.keys))
+            if let onDeleteDownloads {
+                Divider()
+                Button("Delete all downloads", systemImage: "trash", role: .destructive, action: onDeleteDownloads)
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.body.weight(.semibold))

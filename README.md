@@ -101,6 +101,10 @@ The download sheet offers **All episodes** and **Non-filler episodes** presets, 
 
 Open **Library → Downloads → Download activity** to see preparing, downloading, failed, and ready episodes across all series. The screen updates automatically, shows a percentage when the transfer reports a known total, and displays the reason for failures. Use **Retry episode** or **Retry all failed** to restart failed downloads. The filter menu shows active, failed, or ready episodes separately. Episode options let you cancel a transfer or remove a download without removing watch history or resume positions.
 
+## Delete an anime’s downloads
+
+In **Downloads**, touch and hold an anime’s cover and choose **Delete all downloads**. The same action is available in the anime’s **…** menu, including its downloaded-anime page. Confirm to remove that series’ saved episodes and cancel its queued/active transfers. Other anime, your library entry, watched flags, and resume positions are kept. If a file cannot be deleted, it stays listed for retry and the other removals continue.
+
 ## Export downloaded episodes
 
 Open **Downloads → Export all** to save every completed download, or open an anime and choose **Export all** for that series. An episode’s options menu also has **Export video**. Choose a destination in the Files picker.
