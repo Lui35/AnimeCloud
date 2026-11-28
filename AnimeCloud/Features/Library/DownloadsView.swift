@@ -270,6 +270,7 @@ struct DownloadsView: View {
     @ObservedObject var downloads: EpisodeDownloads
 
     @State private var exportRequest: EpisodeExportRequest?
+    @State private var deletingDownloads: Anime?
 
     private var groups: [(anime: Anime, records: [EpisodeDownload])] {
         Dictionary(grouping: downloads.records.values, by: { $0.anime.id })
@@ -327,6 +328,10 @@ struct DownloadsView: View {
                                     .accessibilityElement(children: .combine)
                                 }
                                 .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button("Delete all downloads", systemImage: "trash", role: .destructive) { deletingDownloads = anime }
+                                }
+                                .accessibilityAction(named: "Delete all downloads") { deletingDownloads = anime }
                                 .libraryQuickAdd(anime: anime, store: model.library)
                             }
                         }
@@ -336,6 +341,7 @@ struct DownloadsView: View {
                 }
             }
         }
+        .confirmAnimeDownloadRemoval($deletingDownloads, downloads: downloads)
         .navigationTitle("Downloads")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -372,6 +378,7 @@ struct DownloadsView: View {
 }
 
 struct DownloadedAnimeView: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var navigationVisibility = ScrollAwareNavigationVisibility()
@@ -382,6 +389,7 @@ struct DownloadedAnimeView: View {
     @ObservedObject var progress: PlaybackProgressStore
     @State private var selected: EpisodeDownload?
     @State private var removing: EpisodeDownload?
+    @State private var deletingDownloads: Anime?
     @State private var exportRequest: EpisodeExportRequest?
 
     private var records: [EpisodeDownload] {
@@ -476,7 +484,8 @@ struct DownloadedAnimeView: View {
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                AnimePlaybackMenu(anime: anime, library: library, progress: progress, episodeIDs: Set(records.map(\.id)), isToolbarItem: true)
+                AnimePlaybackMenu(anime: anime, library: library, progress: progress, episodeIDs: Set(records.map(\.id)), isToolbarItem: true,
+                                  onDeleteDownloads: records.isEmpty ? nil : { deletingDownloads = anime })
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Export all", systemImage: "square.and.arrow.up") {
@@ -488,6 +497,7 @@ struct DownloadedAnimeView: View {
         .sheet(item: $exportRequest) { request in
             EpisodeExportSheet(downloads: downloads, episodeIDs: request.episodeIDs)
         }
+        .confirmAnimeDownloadRemoval($deletingDownloads, downloads: downloads) { dismiss() }
         .task { await model.retryPendingWatchSync() }
         .confirmationDialog("Remove download?", isPresented: Binding(
             get: { removing != nil },
@@ -590,5 +600,37 @@ private struct EpisodeFolderExporter: UIViewControllerRepresentable {
         init(onFinish: @escaping () -> Void) { self.onFinish = onFinish }
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { onFinish() }
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { onFinish() }
+    }
+}
+
+private struct AnimeDownloadRemovalConfirmation: ViewModifier {
+    @EnvironmentObject private var model: AppModel
+    @Binding var anime: Anime?
+    @ObservedObject var downloads: EpisodeDownloads
+    var onRemoved: (() -> Void)?
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog("Delete all downloads for this anime?", isPresented: Binding(
+            get: { anime != nil },
+            set: { if !$0 { anime = nil } }
+        ), titleVisibility: .visible, presenting: anime) { target in
+            let count = downloads.records.values.filter { $0.anime.id == target.id }.count
+            Button("Delete all downloads (\(count))", role: .destructive) {
+                do {
+                    try downloads.removeAll(forAnimeID: target.id)
+                    onRemoved?()
+                } catch { model.message = AppMessage(error: error) }
+                anime = nil
+            }
+            Button("Cancel", role: .cancel) { anime = nil }
+        } message: { target in
+            Text("All saved episodes and queued or active downloads for \(target.name) will be removed from this device. Your library entry, watched status, and resume positions are kept.")
+        }
+    }
+}
+
+extension View {
+    func confirmAnimeDownloadRemoval(_ anime: Binding<Anime?>, downloads: EpisodeDownloads, onRemoved: (() -> Void)? = nil) -> some View {
+        modifier(AnimeDownloadRemovalConfirmation(anime: anime, downloads: downloads, onRemoved: onRemoved))
     }
 }

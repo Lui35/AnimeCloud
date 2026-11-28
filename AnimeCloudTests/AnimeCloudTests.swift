@@ -81,6 +81,94 @@ final class AnimeCloudTests: XCTestCase {
         XCTAssertTrue(DownloadEpisodeSelection.eligibleIDs(in: [], records: records, excludingFillers: true).isEmpty)
     }
 
+    @MainActor
+    func testBulkDownloadRemovalIsScopedPersistentAndKeepsWatchHistory() throws {
+        let suite = "AnimeCloudTests.removeSeries.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let directory = URL.homeDirectory.appending(path: "tmp/" + suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let anime = Anime(id: "anime", name: "Series")
+        let other = Anime(id: "other", name: "Other series")
+        let episode = Episode(id: "ready", name: "Episode 1")
+        let package = directory.appending(path: "stream.movpkg")
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        try Data([1]).write(to: package.appending(path: "segment.ts"))
+        let relativePackage = String(package.path.dropFirst(URL.homeDirectory.path.count + 1))
+        let records = [
+            EpisodeDownload(anime: anime, episode: episode, catalogPosition: 0, finalCanonEpisode: nil, status: .ready, relativePath: "ready.mp4"),
+            EpisodeDownload(anime: anime, episode: Episode(id: "stream", name: "Episode 2"), catalogPosition: 1, finalCanonEpisode: nil, status: .ready, relativePath: relativePackage, isHLS: true),
+            EpisodeDownload(anime: anime, episode: Episode(id: "failed", name: "Episode 3"), catalogPosition: 2, finalCanonEpisode: nil, status: .failed),
+            EpisodeDownload(anime: anime, episode: Episode(id: "preparing", name: "Episode 4"), catalogPosition: 3, finalCanonEpisode: nil, status: .preparing),
+            EpisodeDownload(anime: anime, episode: Episode(id: "active", name: "Episode 5"), catalogPosition: 4, finalCanonEpisode: nil, status: .downloading),
+            EpisodeDownload(anime: other, episode: Episode(id: "other", name: "Episode 1"), catalogPosition: 0, finalCanonEpisode: nil, status: .ready, relativePath: "other.mp4")
+        ]
+        try Data([1]).write(to: directory.appending(path: "ready.mp4"))
+        try Data([2]).write(to: directory.appending(path: "other.mp4"))
+        defaults.set(try JSONEncoder().encode(Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })), forKey: "downloads.episodes")
+        let library = LibraryStore(defaults: defaults)
+        library.markSeen(episode, anime: anime)
+        library.setCategory(.watched, for: anime)
+        let progress = PlaybackProgressStore(defaults: defaults)
+        progress.save(episodeID: episode.id, position: 700, duration: 1500)
+        let downloads = EpisodeDownloads(api: .live, defaults: defaults, directory: directory)
+        try downloads.removeAll(forAnimeID: anime.id)
+        XCTAssertEqual(Set(downloads.records.keys), ["other"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appending(path: "ready.mp4").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: package.path))
+        XCTAssertNotNil(downloads.localURL(for: "other"))
+        XCTAssertEqual(Set(EpisodeDownloads(api: .live, defaults: defaults, directory: directory).records.keys), ["other"])
+        XCTAssertTrue(LibraryStore(defaults: defaults).isSeen(episode))
+        XCTAssertEqual(LibraryStore(defaults: defaults).category(for: anime), .watched)
+        XCTAssertEqual(PlaybackProgressStore(defaults: defaults).progress(for: episode.id)?.position, 700)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let staleTask = session.downloadTask(with: URL(string: "https://example.invalid/video.mp4")!)
+        staleTask.taskDescription = records[4].transferID.uuidString
+        downloads.urlSession(session, task: staleTask, didCompleteWithError: URLError(.cancelled))
+        XCTAssertNil(downloads.records["active"], "Late transfer callbacks must not recreate deleted episodes")
+        try downloads.removeAll(forAnimeID: anime.id)
+        XCTAssertEqual(Set(downloads.records.keys), ["other"], "Repeated deletion is harmless")
+    }
+
+    @MainActor
+    func testBulkDownloadRemovalKeepsUndeletableRecordsAndContinues() throws {
+        let suite = "AnimeCloudTests.removeSeriesFailure.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let directory = URL.temporaryDirectory.appending(path: suite)
+        let locked = directory.appending(path: "locked")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try Data([1]).write(to: locked.appending(path: "blocked.mp4"))
+        try Data([2]).write(to: directory.appending(path: "removable.mp4"))
+        let anime = Anime(id: "anime", name: "Series")
+        let blocked = EpisodeDownload(anime: anime, episode: Episode(id: "blocked", name: "Episode 1"), catalogPosition: 0, finalCanonEpisode: nil,
+                                      status: .ready, relativePath: "locked/blocked.mp4")
+        let removable = EpisodeDownload(anime: anime, episode: Episode(id: "removable", name: "Episode 2"), catalogPosition: 1, finalCanonEpisode: nil,
+                                        status: .ready, relativePath: "removable.mp4")
+        defaults.set(try JSONEncoder().encode([blocked.id: blocked, removable.id: removable]), forKey: "downloads.episodes")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        let downloads = EpisodeDownloads(api: .live, defaults: defaults, directory: directory)
+        XCTAssertThrowsError(try downloads.removeAll(forAnimeID: anime.id)) { error in
+            guard case DownloadError.removalFailed(let count, _) = error else { return XCTFail("Expected partial removal error") }
+            XCTAssertEqual(count, 1)
+        }
+        XCTAssertNotNil(downloads.records[blocked.id])
+        XCTAssertNil(downloads.records[removable.id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appending(path: "removable.mp4").path))
+        XCTAssertEqual(Set(EpisodeDownloads(api: .live, defaults: defaults, directory: directory).records.keys), [blocked.id])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+        try downloads.removeAll(forAnimeID: anime.id)
+        XCTAssertTrue(downloads.records.isEmpty)
+    }
+
     func testDownloadProgressHandlesUnknownTotalsAndOverruns() {
         let progress = Progress(totalUnitCount: 100)
         progress.completedUnitCount = 37

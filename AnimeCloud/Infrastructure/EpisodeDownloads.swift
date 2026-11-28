@@ -126,12 +126,28 @@ final class EpisodeDownloads: NSObject, ObservableObject {
 
     func remove(_ episodeID: String) throws {
         guard let record = records[episodeID] else { return }
-        try deleteMedia(for: record)
-        records[episodeID] = nil
+        try removeRecord(record)
         persist()
-        preparation.removeValue(forKey: episodeID)?.cancel()
+    }
+
+    func removeAll(forAnimeID animeID: String) throws {
+        let targets = records.values.filter { $0.anime.id == animeID }
+        var failures = 0
+        var firstError: Error?
+        for record in targets {
+            do { try removeRecord(record) }
+            catch { failures += 1; if firstError == nil { firstError = error } }
+        }
+        persist()
+        if let firstError { throw DownloadError.removalFailed(count: failures, reason: firstError.localizedDescription) }
+    }
+
+    private func removeRecord(_ record: EpisodeDownload) throws {
+        try deleteMedia(for: record)
+        records[record.id] = nil
+        preparation.removeValue(forKey: record.id)?.cancel()
         observations[record.transferID] = nil
-        progress[episodeID] = nil
+        progress[record.id] = nil
         if record.status == .downloading {
             Task {
                 let tasks = record.isHLS ? await streams.allTasks : await files.allTasks + foregroundFiles.allTasks
@@ -473,6 +489,7 @@ extension EpisodeDownloads: URLSessionDownloadDelegate, AVAssetDownloadDelegate 
 
 enum DownloadError: LocalizedError {
     case interrupted, missing, unsupported, exportUnsupported
+    case removalFailed(count: Int, reason: String)
 
     var errorDescription: String? {
         switch self {
@@ -480,6 +497,7 @@ enum DownloadError: LocalizedError {
         case .missing: "This video is missing from the device. Download it again."
         case .unsupported: "This source couldn’t be saved for offline playback."
         case .exportUnsupported: "This streaming download can’t be converted to a video file by iOS. Your download is still available to watch in Anime Cloud."
+        case .removalFailed(let count, let reason): "Couldn’t delete all downloads. \(count) \(count == 1 ? "episode remains" : "episodes remain") in Downloads. \(reason)"
         }
     }
 }
