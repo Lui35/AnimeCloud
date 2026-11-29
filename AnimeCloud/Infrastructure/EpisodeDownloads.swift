@@ -22,6 +22,7 @@ struct EpisodeDownload: Codable, Identifiable {
 @MainActor
 final class EpisodeDownloads: NSObject, ObservableObject {
     @Published private(set) var records: [String: EpisodeDownload] = [:]
+    @Published private(set) var catalogs: [String: [Episode]] = [:]
     @Published private(set) var progress: [String: Double] = [:]
     @Published private(set) var availableArtwork: Set<String> = []
 
@@ -61,6 +62,33 @@ final class EpisodeDownloads: NSObject, ObservableObject {
                 FileManager.default.fileExists(atPath: artworkFile(for: $0).path)
             })
         }
+        if let data = defaults.data(forKey: "downloads.catalogs"),
+           let saved = try? JSONDecoder().decode([String: [Episode]].self, from: data) {
+            let animeIDs = Set(records.values.map { $0.anime.id })
+            catalogs = saved.filter { animeIDs.contains($0.key) }
+        }
+    }
+
+    func episodeCatalog(for animeID: String) -> [Episode] {
+        DownloadEpisodeCatalog.merge(catalogs[animeID] ?? [], records: records.values.filter { $0.anime.id == animeID })
+    }
+
+    func rememberCatalog(_ episodes: [Episode], for animeID: String) {
+        guard !episodes.isEmpty else { return }
+        catalogs[animeID] = DownloadEpisodeCatalog.merge(episodes, records: [])
+        persistCatalogs()
+    }
+
+    func refreshCatalog(for animeID: String, forceRefresh: Bool = false) async throws {
+        guard records.values.contains(where: { $0.anime.id == animeID }) else { return }
+        let detail = try await api.animeDetail(id: animeID, forceRefresh: forceRefresh)
+        try Task.checkCancellation()
+        guard records.values.contains(where: { $0.anime.id == animeID }) else { return }
+        rememberCatalog(detail.episodes, for: animeID)
+    }
+
+    private func persistCatalogs() {
+        defaults.set(try? JSONEncoder().encode(catalogs), forKey: "downloads.catalogs")
     }
 
     func restoreTransfers() async {
@@ -94,6 +122,7 @@ final class EpisodeDownloads: NSObject, ObservableObject {
     }
 
     func enqueue(anime: Anime, catalog: [Episode], selected: Set<String>) {
+        if !selected.isEmpty { rememberCatalog(catalog, for: anime.id) }
         let finalCanonEpisode = catalog.first { !$0.isFiller }
         for (position, episode) in catalog.enumerated() where selected.contains(episode.id) {
             if let existing = records[episode.id] {
@@ -113,8 +142,8 @@ final class EpisodeDownloads: NSObject, ObservableObject {
         start(record)
     }
 
-    func retryAllFailed() {
-        let failedIDs = records.values.filter { $0.status == .failed }.map(\.id)
+    func retryAllFailed(forAnimeID animeID: String? = nil) {
+        let failedIDs = records.values.filter { $0.status == .failed && (animeID == nil || $0.anime.id == animeID) }.map(\.id)
         for id in failedIDs { retry(id) }
     }
 
@@ -155,6 +184,8 @@ final class EpisodeDownloads: NSObject, ObservableObject {
             }
         }
         if !records.values.contains(where: { $0.anime.id == record.anime.id }) {
+            catalogs[record.anime.id] = nil
+            persistCatalogs()
             artworkTasks.removeValue(forKey: record.anime.id)?.cancel()
             try? FileManager.default.removeItem(at: artworkFile(for: record.anime.id))
             availableArtwork.remove(record.anime.id)

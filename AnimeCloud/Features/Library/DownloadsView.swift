@@ -387,6 +387,8 @@ struct DownloadedAnimeView: View {
     @ObservedObject var downloads: EpisodeDownloads
     @ObservedObject var library: LibraryStore
     @ObservedObject var progress: PlaybackProgressStore
+    @State private var showAllEpisodes = false
+    @State private var catalogError: String?
     @State private var selected: EpisodeDownload?
     @State private var removing: EpisodeDownload?
     @State private var deletingDownloads: Anime?
@@ -400,6 +402,18 @@ struct DownloadedAnimeView: View {
                 if first != second { return first > second }
                 return ($0.catalogPosition, $0.id) < ($1.catalogPosition, $1.id)
             }
+    }
+
+    private var catalog: [Episode] { downloads.episodeCatalog(for: anime.id) }
+    private var visibleEpisodes: [Episode] {
+        showAllEpisodes ? catalog : DownloadEpisodeCatalog.savedSpan(in: catalog, records: records)
+    }
+
+    private func refreshCatalog(forceRefresh: Bool = false) async {
+        guard !model.isOffline else { return }
+        do { try await downloads.refreshCatalog(for: anime.id, forceRefresh: forceRefresh); catalogError = nil }
+        catch is CancellationError { }
+        catch { catalogError = "Couldn’t refresh the episode list. Saved episodes are still available." }
     }
 
     private var ready: [EpisodeDownload] {
@@ -448,16 +462,34 @@ struct DownloadedAnimeView: View {
                         }
                         VStack(alignment: .leading, spacing: 14) {
                             if model.hasPendingCloudChanges { DownloadSyncStatus() }
-                            SectionHeading(title: "Downloaded episodes", subtitle: "Newest first")
+                            SectionHeading(title: "Episodes", subtitle: "Newest first · gaps stay visible")
+                            if downloads.catalogs[anime.id] == nil {
+                                Text("Connect to load the complete episode list and reveal episodes that weren’t downloaded.")
+                                    .font(.subheadline).foregroundStyle(CloudTheme.muted)
+                            }
+                            if let catalogError {
+                                Text(catalogError).font(.subheadline).foregroundStyle(CloudTheme.muted)
+                            }
+                            DownloadNextBatchCard(downloads: downloads, anime: anime)
+                            Toggle("Show full episode list", isOn: $showAllEpisodes).tint(CloudTheme.cyan)
+                            Text("Saved: \(DownloadEpisodeCatalog.rangeSummary(ready.map(\.episode)))")
+                                .font(.subheadline).foregroundStyle(CloudTheme.cyan)
+                            let missing = visibleEpisodes.filter { downloads.records[$0.id] == nil }
+                            Text("Not downloaded here: \(missing.filter { !$0.isFiller }.count) non-filler · \(missing.filter(\.isFiller).count) filler")
+                                .font(.subheadline).foregroundStyle(CloudTheme.muted)
                             if records.isEmpty {
                                 Text("No episodes saved on this device.").foregroundStyle(CloudTheme.muted)
                             }
                             LazyVStack(spacing: 12) {
-                                ForEach(records) { record in
-                                    EpisodeRow(anime: anime, episode: record.episode, library: library,
-                                               progressStore: progress, download: record,
-                                               onExport: { exportRequest = EpisodeExportRequest(episodeIDs: [record.id]) }, onRemove: { removing = record }) {
-                                        selected = record
+                                ForEach(visibleEpisodes) { episode in
+                                    if let record = downloads.records[episode.id] {
+                                        EpisodeRow(anime: anime, episode: episode, library: library,
+                                                   progressStore: progress, download: record,
+                                                   onExport: { exportRequest = EpisodeExportRequest(episodeIDs: [record.id]) }, onRemove: { removing = record }) {
+                                            selected = record
+                                        }
+                                    } else {
+                                        MissingEpisodeDownloadRow(downloads: downloads, anime: anime, episode: episode, catalog: catalog)
                                     }
                                 }
                             }
@@ -484,7 +516,7 @@ struct DownloadedAnimeView: View {
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                AnimePlaybackMenu(anime: anime, library: library, progress: progress, episodeIDs: Set(records.map(\.id)), isToolbarItem: true,
+                AnimePlaybackMenu(anime: anime, library: library, progress: progress, episodeIDs: Set(catalog.map(\.id)), isToolbarItem: true,
                                   onDeleteDownloads: records.isEmpty ? nil : { deletingDownloads = anime })
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -499,6 +531,8 @@ struct DownloadedAnimeView: View {
         }
         .confirmAnimeDownloadRemoval($deletingDownloads, downloads: downloads) { dismiss() }
         .task { await model.retryPendingWatchSync() }
+        .task(id: model.isOffline) { await refreshCatalog() }
+        .refreshable { await refreshCatalog(forceRefresh: true) }
         .confirmationDialog("Remove download?", isPresented: Binding(
             get: { removing != nil },
             set: { if !$0 { removing = nil } }

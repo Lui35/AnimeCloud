@@ -32,7 +32,7 @@ final class AppModel: ObservableObject {
     private var aniListAutomaticSyncTask: Task<Void, Never>?
     private var syncInProgress = false
     private var connectivity: NWPathMonitor?
-    private var isOffline = false
+    @Published private(set) var isOffline = false
 
     var hasPendingCloudChanges: Bool {
         session.map { defaults.bool(forKey: dirtyKey(for: $0)) } ?? false

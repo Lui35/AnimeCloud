@@ -169,6 +169,118 @@ final class AnimeCloudTests: XCTestCase {
         XCTAssertTrue(downloads.records.isEmpty)
     }
 
+    func testDownloadCatalogKeepsRealGapsAndLimitsTheSavedSpan() {
+        let anime = Anime(id: "show", name: "Series")
+        let catalog = (1...150).reversed().map { Episode(id: String($0), name: "Episode \($0)", filer: $0 == 25 ? "1" : nil) }
+        let records = [20, 24, 26, 50].map { number in
+            EpisodeDownload(anime: anime, episode: catalog.first { $0.id == String(number) }!, catalogPosition: 150 - number, finalCanonEpisode: nil, status: .ready)
+        }
+        let span = DownloadEpisodeCatalog.savedSpan(in: catalog, records: records)
+        XCTAssertEqual(span.first?.id, "50")
+        XCTAssertEqual(span.last?.id, "20")
+        XCTAssertEqual(span.count, 31)
+        XCTAssertTrue(span.first { $0.id == "25" }?.isFiller == true)
+        XCTAssertTrue(span.contains { $0.id == "23" }, "A missing canon episode stays in the sequence")
+        XCTAssertEqual(DownloadEpisodeCatalog.merge(catalog + [catalog[0]], records: records).count, 150)
+        XCTAssertEqual(DownloadEpisodeCatalog.rangeSummary(records.map(\.episode)), "20, 24, 26, 50")
+        XCTAssertEqual(DownloadEpisodeCatalog.rangeSummary([Episode(id: "special", name: "Special")]), "1 special")
+        XCTAssertTrue(DownloadEpisodeCatalog.savedSpan(in: catalog, records: []).isEmpty)
+    }
+
+    func testNextDownloadBatchAfterFiftySkipsFillersAndExistingTransfers() {
+        let anime = Anime(id: "show", name: "Series")
+        let catalog = (1...150).reversed().map { Episode(id: String($0), name: "Episode \($0)", filer: [52, 55].contains($0) ? "1" : nil) }
+        var records = (1...50).map { number in
+            EpisodeDownload(anime: anime, episode: catalog.first { $0.id == String(number) }!, catalogPosition: 150 - number, finalCanonEpisode: nil, status: .ready)
+        }
+        records.append(EpisodeDownload(anime: anime, episode: catalog.first { $0.id == "51" }!, catalogPosition: 99, finalCanonEpisode: nil, status: .downloading))
+        records.append(EpisodeDownload(anime: anime, episode: catalog.first { $0.id == "53" }!, catalogPosition: 97, finalCanonEpisode: nil, status: .failed))
+        let batch = DownloadEpisodeCatalog.nextBatch(in: catalog, records: records, count: 20, includeFillers: false)
+        XCTAssertEqual(batch.count, 20)
+        XCTAssertEqual(batch.first?.id, "53")
+        XCTAssertEqual(batch.last?.id, "73")
+        XCTAssertFalse(batch.contains { $0.isFiller || $0.id == "51" })
+        XCTAssertEqual(DownloadEpisodeCatalog.nextBatch(in: catalog, records: records, count: 3, includeFillers: true).map(\.id), ["52", "53", "54"])
+        XCTAssertTrue(DownloadEpisodeCatalog.nextBatch(in: catalog, records: [], count: 20, includeFillers: false).isEmpty)
+        XCTAssertTrue(DownloadEpisodeCatalog.nextBatch(in: catalog, records: records, count: 0, includeFillers: false).isEmpty)
+        let final = EpisodeDownload(anime: anime, episode: catalog[0], catalogPosition: 0, finalCanonEpisode: nil, status: .ready)
+        XCTAssertTrue(DownloadEpisodeCatalog.nextBatch(in: catalog, records: records + [final], count: 20, includeFillers: true).isEmpty)
+    }
+
+    @MainActor
+    func testDownloadCatalogPersistsOfflineAndIsRemovedWithItsSeries() throws {
+        let suite = "AnimeCloudTests.downloadCatalog.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let directory = URL.temporaryDirectory.appending(path: suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        let anime = Anime(id: "show", name: "Series")
+        let other = Anime(id: "other", name: "Other")
+        let first = Episode(id: "1", name: "Episode 1")
+        let filler = Episode(id: "2", name: "Episode 2", filer: "1")
+        let third = Episode(id: "3", name: "Episode 3")
+        let oldExtra = Episode(id: "special", name: "Special")
+        let records = [
+            EpisodeDownload(anime: anime, episode: first, catalogPosition: 2, finalCanonEpisode: nil, status: .ready),
+            EpisodeDownload(anime: anime, episode: third, catalogPosition: 0, finalCanonEpisode: nil, status: .ready),
+            EpisodeDownload(anime: anime, episode: oldExtra, catalogPosition: 3, finalCanonEpisode: nil, status: .ready),
+            EpisodeDownload(anime: other, episode: Episode(id: "other1", name: "Episode 1"), catalogPosition: 0, finalCanonEpisode: nil, status: .ready)
+        ]
+        defaults.set(try JSONEncoder().encode(Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })), forKey: "downloads.episodes")
+        let downloads = EpisodeDownloads(api: .live, defaults: defaults, directory: directory)
+        downloads.enqueue(anime: anime, catalog: [third, filler, first], selected: [first.id])
+        downloads.rememberCatalog([records[3].episode], for: other.id)
+        let restored = EpisodeDownloads(api: .live, defaults: defaults, directory: directory)
+        XCTAssertEqual(restored.episodeCatalog(for: anime.id).map(\.id), ["3", "2", "1", "special"])
+        XCTAssertTrue(restored.episodeCatalog(for: anime.id)[1].isFiller)
+        XCTAssertEqual(restored.records.count, 4, "Missing placeholders must never become download records")
+        try restored.removeAll(forAnimeID: anime.id)
+        XCTAssertNil(restored.catalogs[anime.id])
+        XCTAssertNotNil(restored.catalogs[other.id])
+        XCTAssertNil(EpisodeDownloads(api: .live, defaults: defaults, directory: directory).catalogs[anime.id])
+    }
+
+    @MainActor
+    func testRetryFailedDownloadsIsScopedToOneAnime() throws {
+        let suite = "AnimeCloudTests.scopedRetry.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let directory = URL.temporaryDirectory.appending(path: suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        let first = EpisodeDownload(anime: Anime(id: "a", name: "A"), episode: Episode(id: "a1", name: "Episode 1"), catalogPosition: 0, finalCanonEpisode: nil, status: .failed)
+        let other = EpisodeDownload(anime: Anime(id: "b", name: "B"), episode: Episode(id: "b1", name: "Episode 1"), catalogPosition: 0, finalCanonEpisode: nil, status: .failed)
+        defaults.set(try JSONEncoder().encode([first.id: first, other.id: other]), forKey: "downloads.episodes")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DownloadRetryFixtureProtocol.self]
+        let downloads = EpisodeDownloads(api: LegacyAPI(session: URLSession(configuration: configuration)), defaults: defaults, directory: directory)
+        defer { try? downloads.remove(first.id) }
+        downloads.retryAllFailed(forAnimeID: "a")
+        XCTAssertEqual(downloads.records[first.id]?.status, .preparing)
+        XCTAssertNotEqual(downloads.records[first.id]?.transferID, first.transferID)
+        XCTAssertEqual(downloads.records[other.id]?.status, .failed)
+        XCTAssertEqual(downloads.records[other.id]?.transferID, other.transferID)
+    }
+
+    @MainActor
+    func testLegacyDownloadsBackfillCatalogFromMetadataWithoutAddingTransfers() async throws {
+        let suite = "AnimeCloudTests.downloadCatalogBackfill.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let record = EpisodeDownload(anime: Anime(id: "series", name: "Series"), episode: Episode(id: "1", name: "Episode 1"), catalogPosition: 0, finalCanonEpisode: nil, status: .ready)
+        defaults.set(try JSONEncoder().encode([record.id: record]), forKey: "downloads.episodes")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DownloadCatalogFixtureProtocol.self]
+        let downloads = EpisodeDownloads(api: LegacyAPI(session: URLSession(configuration: configuration)), defaults: defaults)
+        XCTAssertEqual(downloads.episodeCatalog(for: "series").count, 1)
+        try await downloads.refreshCatalog(for: "series", forceRefresh: true)
+        XCTAssertEqual(downloads.episodeCatalog(for: "series").map(\.id), ["3", "2", "1"])
+        XCTAssertTrue(downloads.episodeCatalog(for: "series")[1].isFiller)
+        XCTAssertEqual(downloads.records.count, 1, "Refreshing metadata must not create or start downloads")
+        let restored = EpisodeDownloads(api: .live, defaults: defaults)
+        XCTAssertEqual(restored.episodeCatalog(for: "series").count, 3)
+        try downloads.removeAll(forAnimeID: "series")
+        try await downloads.refreshCatalog(for: "series")
+        XCTAssertNil(downloads.catalogs["series"], "Opening an already-deleted series must not recreate metadata")
+    }
+
     func testDownloadProgressHandlesUnknownTotalsAndOverruns() {
         let progress = Progress(totalUnitCount: 100)
         progress.completedUnitCount = 37
@@ -1464,6 +1576,19 @@ private final class DownloadRetryFixtureProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+    }
+    override func stopLoading() {}
+}
+
+private final class DownloadCatalogFixtureProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let body = #"{"result":[{"id":"3","name":"Episode 3"},{"id":"2","name":"Episode 2","filer":"1"},{"id":"1","name":"Episode 1"}]}"#
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
 }
