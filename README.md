@@ -97,9 +97,13 @@ Open an anime’s **… → Mark all episodes unwatched** action and confirm to 
 
 The download sheet offers **All episodes** and **Non-filler episodes** presets, each showing the number available. Presets apply to the current episode range and skip completed or active downloads, while allowing failed episodes to be retried. The selection count and filler count stay above the download button. Starting a download opens activity monitoring directly.
 
-## Download activity
+## Download activity and missing episodes
 
-Open **Library → Downloads → Download activity** to see preparing, downloading, failed, and ready episodes across all series. The screen updates automatically, shows a percentage when the transfer reports a known total, and displays the reason for failures. Use **Retry episode** or **Retry all failed** to restart failed downloads. The filter menu shows active, failed, or ready episodes separately. Episode options let you cancel a transfer or remove a download without removing watch history or resume positions.
+**Library → Downloads → Download activity** groups downloads by anime. Series with failures show an error badge and appear first. Open a series for its saved episode ranges, active transfers, failures, and gaps. Filters narrow the list, and **Retry all failed** retries only that series.
+
+Downloaded-anime pages keep placeholders for episodes missing inside the downloaded span, including fillers. **Show full episode list** reveals episodes outside that span. Missing episodes show their actual title/type and a **Download episode** button; failed transfers offer retry. New downloads save the full episode catalog locally, so gaps remain visible offline. Older downloads fill in that metadata when opened online; until then, the app shows the episode information it already knows.
+
+**Download the next episodes** continues after the latest saved episode. Choose a batch size (default 20), toggle fillers, review the episode preview, then download. Already saved or active episodes are skipped, and failures in the next batch can be retried. Downloads always require your confirmation through the button; nothing starts automatically. Offline download/retry controls become available again when connectivity returns.
 
 ## Delete an anime’s downloads
 
