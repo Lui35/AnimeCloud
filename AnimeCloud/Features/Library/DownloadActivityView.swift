@@ -91,6 +91,7 @@ struct AnimeDownloadActivityView: View {
     @ObservedObject var downloads: EpisodeDownloads
     @State private var filter: Filter = .all
     @State private var showAllEpisodes = false
+    @State private var errorDownload: EpisodeDownload?
     @State private var removing: EpisodeDownload?
     @State private var catalogError: String?
 
@@ -138,9 +139,11 @@ struct AnimeDownloadActivityView: View {
                     }
                     ForEach(filteredEpisodes) { episode in
                         if let record = downloads.records[episode.id] {
-                            activityRow(record).padding(16).cloudPanel()
+                            CompactDownloadActivityRow(record: record, downloads: downloads,
+                                                       onRemove: { removing = $0 }, onShowError: { errorDownload = $0 })
+                                .cloudPanel()
                         } else {
-                            MissingEpisodeDownloadRow(downloads: downloads, anime: anime, episode: episode, catalog: catalog)
+                            MissingEpisodeDownloadRow(downloads: downloads, anime: anime, episode: episode, catalog: catalog, compact: true)
                         }
                     }
                 }
@@ -160,6 +163,9 @@ struct AnimeDownloadActivityView: View {
                 .buttonStyle(PrimaryCapsuleStyle()).disabled(model.isOffline)
                 .padding().background(.regularMaterial)
             }
+        }
+        .alert(item: $errorDownload) { record in
+            Alert(title: Text("Download failed"), message: Text(record.failure ?? "The download couldn’t finish. Try again."), dismissButton: .default(Text("OK")))
         }
         .confirmationDialog("Remove download?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } }
@@ -185,96 +191,76 @@ struct AnimeDownloadActivityView: View {
                 Text("Connect to load the full episode list and reveal skipped episodes.").font(.footnote).foregroundStyle(CloudTheme.muted)
             }
             if let catalogError { Text(catalogError).font(.footnote).foregroundStyle(CloudTheme.muted) }
-            NavigationLink {
-                DownloadedAnimeView(anime: anime, downloads: downloads, library: model.library, progress: model.playbackProgress)
-            } label: {
-                Label("View saved episodes & download next batch", systemImage: "play.rectangle")
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .buttonStyle(.bordered).tint(CloudTheme.cyan)
+
         }
         .padding(16).cloudPanel()
     }
 
-    private func activityRow(_ record: EpisodeDownload) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                RemoteArtwork(url: nil, fallbackFileURL: downloads.artworkURL(for: record.anime.id))
-                    .frame(width: 48, height: 68)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(record.episode.name).font(.headline)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .combine)
-                Menu {
-                    Button(record.status == .preparing || record.status == .downloading ? "Cancel download" : "Remove download", role: .destructive) {
-                        removing = record
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Options for \(record.anime.name), \(record.episode.name)")
+}
+
+struct CompactDownloadActivityRow: View {
+    @EnvironmentObject private var model: AppModel
+    let record: EpisodeDownload
+    @ObservedObject var downloads: EpisodeDownloads
+    let onRemove: (EpisodeDownload) -> Void
+    let onShowError: (EpisodeDownload) -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            RemoteArtwork(url: nil, fallbackFileURL: downloads.artworkURL(for: record.anime.id))
+                .frame(width: 36, height: 50).clipShape(RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(record.episode.name).font(.subheadline.weight(.semibold))
+                status
             }
-            switch record.status {
-            case .preparing:
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Preparing download…").font(.subheadline)
-                }
-            case .downloading:
-                if let fraction = downloads.progress[record.id] {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(fraction >= 1 ? "Finishing download…" : "Downloading")
-                            Spacer()
-                            Text(fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit()
-                        }
-                        .font(.subheadline)
-                        ProgressView(value: fraction)
-                            .tint(CloudTheme.cyan)
-                            .accessibilityLabel("Download progress for \(record.episode.name)")
-                    }
-                } else {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("Downloading…").font(.subheadline)
-                    }
-                }
-            case .failed:
-                Label("Download failed", systemImage: "exclamationmark.triangle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(CloudTheme.coral)
-                Text(record.failure ?? "The download couldn’t finish. Try again.")
-                    .font(.footnote)
-                    .foregroundStyle(CloudTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(CloudTheme.coral.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if record.status == .failed {
                 Button { downloads.retry(record.id) } label: {
-                    Label("Retry episode", systemImage: "arrow.clockwise")
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                    Image(systemName: "arrow.clockwise").frame(width: 44, height: 44).contentShape(Rectangle())
                 }
-                .buttonStyle(.bordered)
-                .tint(CloudTheme.cyan).disabled(model.isOffline)
-                .accessibilityLabel("Retry \(record.anime.name), \(record.episode.name)")
-            case .ready:
-                Label("Ready to watch offline", systemImage: "checkmark.circle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(CloudTheme.cyan)
-                NavigationLink {
-                    DownloadedAnimeView(anime: record.anime, downloads: downloads, library: model.library, progress: model.playbackProgress)
-                } label: {
-                    Label("View episodes", systemImage: "play.circle")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(.bordered).tint(CloudTheme.cyan)
+                .buttonStyle(.plain).tint(CloudTheme.cyan).disabled(model.isOffline)
+                .accessibilityLabel("Retry \(record.episode.name)")
             }
+            Menu {
+                if record.status == .failed {
+                    Button("Error details", systemImage: "info.circle") { onShowError(record) }
+                }
+                Button(record.status == .preparing || record.status == .downloading ? "Cancel download" : "Remove download", role: .destructive) {
+                    onRemove(record)
+                }
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Options for \(record.episode.name)")
         }
-        .padding(.vertical, 4)
+        .padding(10)
         .foregroundStyle(.white)
+    }
+
+    @ViewBuilder private var status: some View {
+        switch record.status {
+        case .preparing:
+            Text("Preparing…").font(.caption).foregroundStyle(CloudTheme.muted)
+        case .downloading:
+            if let fraction = downloads.progress[record.id] {
+                HStack(spacing: 8) {
+                    ProgressView(value: fraction).tint(CloudTheme.cyan)
+                        .accessibilityLabel("Download progress for \(record.episode.name)")
+                    Text(fraction, format: .percent.precision(.fractionLength(0)))
+                        .font(.caption.monospacedDigit()).foregroundStyle(CloudTheme.muted)
+                }
+            } else {
+                Text("Downloading…").font(.caption).foregroundStyle(CloudTheme.muted)
+            }
+        case .failed:
+            Label("Failed", systemImage: "exclamationmark.circle.fill")
+                .font(.caption).foregroundStyle(CloudTheme.coral)
+            Text(record.failure ?? "Couldn’t finish downloading")
+                .font(.caption2).foregroundStyle(CloudTheme.muted).lineLimit(1)
+        case .ready:
+            Label("Saved", systemImage: "checkmark.circle.fill")
+                .font(.caption).foregroundStyle(CloudTheme.cyan)
+        }
     }
 }

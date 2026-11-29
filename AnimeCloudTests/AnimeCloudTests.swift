@@ -1,8 +1,62 @@
 import XCTest
 import UIKit
+import SwiftUI
 @testable import AnimeCloud
 
 final class AnimeCloudTests: XCTestCase {
+    @MainActor
+    private func downloadRowHeight<V: View>(_ view: V, model: AppModel, typeSize: DynamicTypeSize = .large) -> CGFloat {
+        let host = UIHostingController(rootView: view.environmentObject(model).environment(\.dynamicTypeSize, typeSize))
+        host.loadViewIfNeeded()
+        return host.sizeThatFits(in: CGSize(width: 343, height: 2000)).height
+    }
+
+    @MainActor
+    func testMissingDownloadRowMatchesNormalEpisodeHeightAndAllowsLargerText() {
+        let suite = "AnimeCloudTests.compactMissing.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(api: .live, defaults: defaults)
+        let anime = Anime(id: "series", name: "Series")
+        let episode = Episode(id: "25", name: "Episode 25", filer: "1")
+        let normal = EpisodeRow(anime: anime, episode: episode, library: model.library, progressStore: model.playbackProgress, onOpen: {})
+        let missing = MissingEpisodeDownloadRow(downloads: model.downloads, anime: anime, episode: episode, catalog: [episode])
+        let normalHeight = downloadRowHeight(normal, model: model)
+        let missingHeight = downloadRowHeight(missing, model: model)
+        XCTAssertEqual(missingHeight, normalHeight, accuracy: 1, "Missing episodes should occupy the normal episode row footprint")
+        XCTAssertGreaterThan(downloadRowHeight(missing, model: model, typeSize: .accessibility3), missingHeight,
+                             "Large text must grow the row rather than clip inside a fixed height")
+    }
+
+    @MainActor
+    func testCompactActivityAndCollapsedBatchFitNormalEpisodeRowHeight() throws {
+        let suite = "AnimeCloudTests.compactActivity.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let anime = Anime(id: "series", name: "Series")
+        let episodes = (1...3).reversed().map { Episode(id: String($0), name: "Episode \($0)") }
+        let record = EpisodeDownload(anime: anime, episode: episodes[2], catalogPosition: 2, finalCanonEpisode: nil, status: .ready)
+        defaults.set(try JSONEncoder().encode([record.id: record]), forKey: "downloads.episodes")
+        let model = AppModel(api: .live, defaults: defaults)
+        model.downloads.rememberCatalog(episodes, for: anime.id)
+        let normal = EpisodeRow(anime: anime, episode: record.episode, library: model.library, progressStore: model.playbackProgress, onOpen: {})
+        let normalHeight = downloadRowHeight(normal, model: model)
+        let saved = CompactDownloadActivityRow(record: record, downloads: model.downloads, onRemove: { _ in }, onShowError: { _ in })
+        XCTAssertLessThanOrEqual(downloadRowHeight(saved, model: model), normalHeight)
+        let missing = MissingEpisodeDownloadRow(downloads: model.downloads, anime: anime, episode: episodes[0], catalog: episodes, compact: true)
+        XCTAssertLessThanOrEqual(downloadRowHeight(missing, model: model), normalHeight)
+        var failedRecord = record
+        failedRecord.status = .failed
+        failedRecord.failure = "The connection was lost. Try again when you’re online."
+        let failed = CompactDownloadActivityRow(record: failedRecord, downloads: model.downloads, onRemove: { _ in }, onShowError: { _ in })
+        let failedHeight = downloadRowHeight(failed, model: model)
+        XCTAssertLessThanOrEqual(failedHeight, normalHeight, "Error details should not expand every activity card")
+        XCTAssertGreaterThan(downloadRowHeight(failed, model: model, typeSize: .accessibility3), failedHeight)
+        let batch = DownloadNextBatchCard(downloads: model.downloads, anime: anime)
+        XCTAssertLessThanOrEqual(downloadRowHeight(batch, model: model), normalHeight + 8,
+                                 "Collapsed batch controls should stay compact until options are expanded")
+    }
+
     @MainActor
     func testResetAnimeWatchStatePersistsAndSurvivesStaleSync() throws {
         let suite = "AnimeCloudTests.rewatch.\(UUID())"
