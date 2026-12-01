@@ -615,6 +615,10 @@ struct PlayerSheet: View {
     @State private var homePCSession: HomePCPlayback?
     @State private var usesHomePC = false
     @State private var bypassHomePC = false
+    @State private var forceHomePC = false
+    @State private var preferEnhancedDownload = false
+    @State private var savingEnhanced = false
+    @State private var preparationMessage = "Preparing episode on your PC…"
     @State private var error: String?
     @State private var assetDuration: Double = 0
     @State private var timeObserver: Any?
@@ -705,10 +709,10 @@ struct PlayerSheet: View {
                 else {
                     VStack(spacing: 14) {
                         ProgressView()
-                        Text(usesHomePC ? "Preparing episode on your PC…" : (progressStore.progress(for: episode.id) == nil ? "Preparing playback…" : "Preparing your resume point…"))
+                        Text(usesHomePC ? preparationMessage : (progressStore.progress(for: episode.id) == nil ? "Preparing playback…" : "Preparing your resume point…"))
                             .font(.subheadline).foregroundStyle(.white.opacity(0.7))
                         if usesHomePC {
-                            Text("The preview downloads the source to your PC first.")
+                            Text("Your PC uses Anime4K A+A HQ. Existing PC copies are reused.")
                                 .font(.caption).foregroundStyle(.secondary)
                             Button("Continue original video", action: continueOriginalPlayback)
                                 .buttonStyle(.bordered)
@@ -717,14 +721,14 @@ struct PlayerSheet: View {
                 }
             }
             .overlay(alignment: .top) {
-                if downloadedPlayback, player != nil {
-                    Label("Playing offline", systemImage: "arrow.down.circle.fill")
+                if downloadedPlayback, player != nil, !usesHomePC {
+                    Label(preferEnhancedDownload || model.downloads.originalURL(for: episode.id) == nil ? "Enhanced copy · Offline" : "Playing offline", systemImage: "arrow.down.circle.fill")
                         .font(.caption.weight(.semibold))
                         .padding(8)
                         .background(.regularMaterial, in: Capsule())
                         .allowsHitTesting(false)
                 } else if usesHomePC, player != nil {
-                    Label("Home PC stream · Preview", systemImage: "desktopcomputer")
+                    Label("Home PC · A+A HQ · \(homePCSession?.resolution == "2160" ? "4K" : "1080p")", systemImage: "desktopcomputer")
                         .font(.caption.weight(.semibold)).padding(8)
                         .background(.regularMaterial, in: Capsule())
                         .allowsHitTesting(false)
@@ -742,6 +746,7 @@ struct PlayerSheet: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if player != nil, !isFullscreen {
+                        playbackSourceMenu
                         if usesHomePC {
                             Button("Use original video", systemImage: "desktopcomputer", action: continueOriginalPlayback)
                                 .labelStyle(.iconOnly)
@@ -786,6 +791,13 @@ struct PlayerSheet: View {
                 displaySleep.update(isPlaybackActive: false, isAppActive: false)
             }
         }
+        .sheet(isPresented: $savingEnhanced) {
+            HomePCSaveView(existing: homePCSession, makeSession: createPCSession) { file, resolution in
+                try model.downloads.storeEnhancedCopy(file, anime: anime, episode: episode,
+                    position: episodes.firstIndex(where: { $0.id == episode.id }) ?? 0, resolution: resolution)
+                model.downloads.rememberCatalog(episodes, for: anime.id)
+            }
+        }
         .fullScreenCover(isPresented: $isFullscreen) {
             FullscreenPlaybackView(
                 player: $player,
@@ -793,6 +805,7 @@ struct PlayerSheet: View {
                 benchmark: anime4KBenchmark,
                 pictureInPicture: pictureInPicture,
                 isHomePC: usesHomePC,
+                isEnhancedCopy: preferEnhancedDownload || (model.downloads.originalURL(for: episode.id) == nil && model.downloads.enhancedURL(for: episode.id) != nil),
                 continueOriginal: continueOriginalPlayback,
                 isPresented: $isFullscreen,
                 animeName: anime.name,
@@ -810,11 +823,78 @@ struct PlayerSheet: View {
     }
 
     private var anime4KMode: Anime4KPlaybackMode {
-        usesHomePC ? .off : (Anime4KPlaybackMode(rawValue: anime4KModeRawValue) ?? .off)
+        usesHomePC || preferEnhancedDownload || (model.downloads.originalURL(for: episode.id) == nil && model.downloads.enhancedURL(for: episode.id) != nil) ? .off : (Anime4KPlaybackMode(rawValue: anime4KModeRawValue) ?? .off)
+    }
+
+    private var playbackSourceMenu: some View {
+        Menu {
+            if model.downloads.originalURL(for: episode.id) != nil || !downloadedPlayback {
+                Button(model.downloads.originalURL(for: episode.id) != nil ? "Play original download" : "Play original stream") {
+                    continueOriginalPlayback()
+                }
+            }
+            if model.downloads.enhancedURL(for: episode.id) != nil {
+                Button("Play saved enhanced copy") {
+                    preferEnhancedDownload = true
+                    forceHomePC = false
+                    bypassHomePC = true
+                    tearDownPlayer(deactivateAudio: false)
+                    retryToken = UUID()
+                }
+            }
+            if HomePCSettings.shared.pairing != nil {
+                Button("Play enhanced on PC · A+A HQ") {
+                    forceHomePC = true
+                    bypassHomePC = false
+                    preferEnhancedDownload = false
+                    tearDownPlayer(deactivateAudio: false)
+                    retryToken = UUID()
+                }
+                Button("Save enhanced copy to phone") { savingEnhanced = true }
+            }
+        } label: {
+            Label("Playback source", systemImage: "rectangle.on.rectangle")
+                .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+        }
+    }
+
+    @MainActor
+    private func createPCSession() async throws -> HomePCPlayback {
+        guard let pairing = HomePCSettings.shared.pairing else {
+            throw HomePCError.message("Pair a PC in You → Home PC enhancement first.")
+        }
+        let resolution = HomePCSettings.shared.resolution
+        preparationMessage = "Checking for an existing PC copy…"
+        if let cached = try await HomePCPlayback.cached(episodeID: episode.id, pairing: pairing, resolution: resolution) {
+            return cached
+        }
+        var source: URL
+        var temporary: URL?
+        defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
+        if let local = model.downloads.originalURL(for: episode.id) {
+            if model.downloads.records[episode.id]?.isHLS == true {
+                preparationMessage = "Preparing your downloaded episode for the PC…"
+                let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+                temporary = directory
+                let root = try await model.downloads.exportVideos([episode.id], to: directory)
+                let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey])
+                guard let exported = files?.allObjects.compactMap({ $0 as? URL }).first(where: { $0.pathExtension == "mp4" }) else {
+                    throw DownloadError.exportUnsupported
+                }
+                source = exported
+            } else { source = local }
+            preparationMessage = "Connecting to PC and sending the download if needed…"
+        } else {
+            preparationMessage = "Preparing episode on your PC…"
+            source = try await model.api.playback(epID: episode.id, quality: "1").url
+        }
+        return try await HomePCPlayback.create(source: source, pairing: pairing, episodeID: episode.id, resolution: resolution)
     }
 
     private func continueOriginalPlayback() {
         bypassHomePC = true
+        forceHomePC = false
+        preferEnhancedDownload = false
         anime4KModeRawValue = Anime4KPlaybackMode.off.rawValue
         isFullscreen = false
         tearDownPlayer(deactivateAudio: false)
@@ -850,21 +930,22 @@ struct PlayerSheet: View {
 
         do {
             var url: URL
-            if let local = model.downloads.localURL(for: episode.id) {
+            let settings = HomePCSettings.shared
+            let local = model.downloads.localURL(for: episode.id)
+            if forceHomePC || (!bypassHomePC && local == nil && !downloadedPlayback && settings.enabled && settings.pairing != nil) {
+                usesHomePC = true
+                let session = try await createPCSession()
+                guard requestIsCurrent(requestID) else { session.stop(); return }
+                homePCSession = session
+                url = try await session.prepare()
+            } else if preferEnhancedDownload, let enhanced = model.downloads.enhancedURL(for: episode.id) {
+                url = enhanced
+            } else if let local {
                 url = local
             } else if downloadedPlayback {
                 throw DownloadError.missing
             } else {
                 url = try await model.api.playback(epID: episode.id, quality: "1").url
-                guard requestIsCurrent(requestID) else { return }
-                let settings = HomePCSettings.shared
-                if !bypassHomePC, settings.enabled, let pairing = settings.pairing {
-                    usesHomePC = true
-                    let session = try await HomePCPlayback.create(source: url, pairing: pairing)
-                    guard requestIsCurrent(requestID) else { session.stop(); return }
-                    homePCSession = session
-                    url = try await session.prepare()
-                }
             }
             guard requestIsCurrent(requestID) else { return }
             let asset = AVURLAsset(url: url)
@@ -1129,6 +1210,7 @@ private struct FullscreenPlaybackView: View {
     @ObservedObject var benchmark: Anime4KBenchmarkController
     let pictureInPicture: PlaybackPictureInPicture
     let isHomePC: Bool
+    let isEnhancedCopy: Bool
     let continueOriginal: () -> Void
     @Binding var isPresented: Bool
     let animeName: String
@@ -1241,7 +1323,7 @@ private struct FullscreenPlaybackView: View {
         .overlay(alignment: .top) {
             if let player, controlsAreVisible, !benchmark.isRunning, benchmark.report == nil {
                 HStack {
-                    if !isHomePC {
+                    if !isHomePC && !isEnhancedCopy {
                         Button { benchmark.start(player: player) } label: {
                             Image(systemName: "gauge.with.dots.needle.67percent")
                                 .frame(width: 44, height: 44)
@@ -1265,7 +1347,7 @@ private struct FullscreenPlaybackView: View {
                             Button(action: continueOriginal) {
                                 Image(systemName: "desktopcomputer").frame(width: 44, height: 44)
                             }.accessibilityLabel("Home PC stream. Use original video")
-                        } else {
+                        } else if !isEnhancedCopy {
                             Anime4KModeMenu(mode: mode, selectMode: selectMode)
                         }
                         Button { isPresented = false } label: {
@@ -1318,7 +1400,7 @@ private struct FullscreenPlaybackView: View {
     }
 
     private var mode: Anime4KPlaybackMode {
-        isHomePC ? .off : (Anime4KPlaybackMode(rawValue: modeRawValue) ?? .off)
+        isHomePC || isEnhancedCopy ? .off : (Anime4KPlaybackMode(rawValue: modeRawValue) ?? .off)
     }
 
     private func selectMode(_ mode: Anime4KPlaybackMode) {

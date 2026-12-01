@@ -34,6 +34,14 @@ def main():
             def log_message(self, *_): pass
 
             def do_GET(self):
+                if self.path == '/sample.mp4':
+                    body = fixture.read_bytes()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'video/mp4')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if self.path != '/pairing':
                     self.send_error(404)
                     return
@@ -52,7 +60,7 @@ def main():
             shutil.copyfile(fixture, destination)
 
         control = ThreadingHTTPServer(('127.0.0.1', 47990), Control)
-        with patch.object(pc, 'public_source', side_effect=validate), patch.object(pc, 'download_source', side_effect=download):
+        with patch.object(pc, 'public_source', side_effect=validate), patch.object(pc, 'download_source', side_effect=download), patch.object(pc.Companion, 'check_space'):
             threading.Thread(target=api.serve_forever, daemon=True).start()
             print('Local simulator fixture ready (software transport test only).', flush=True)
             try:

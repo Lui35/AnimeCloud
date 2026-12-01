@@ -104,9 +104,9 @@ jobs:
           RELEASE_NOTES: |
             Download the unsigned IPA below for use with LiveContainer or another compatible sideloading tool. The archive is intentionally unsigned and must be signed by the installation tool for the target device.
 
-            Home PC enhancement preview: extract AnimeCloud-HomePC.zip on a Windows NVIDIA PC and run Companion/Start-Companion.cmd. Install Python and a full FFmpeg build first (see the included README). On iPhone, open You → Home PC enhancement → Scan PC QR code, scan the private PC pairing page, then tap Pair PC. Keep the PC awake on the same home network while watching.
+            A+A HQ and offline copies: extract AnimeCloud-HomePC.zip on a Windows NVIDIA PC and run Companion/Start-Companion.cmd. Install Python and a full FFmpeg build first (see the included README). On iPhone, open You → Home PC enhancement → Scan PC QR code, scan the private PC pairing page, then tap Pair PC. Keep the PC awake on the same home network while watching.
 
-            The preview supports direct HTTPS MP4 sources and downloads the original to the PC before streaming. HLS sources and separate subtitle tracks use original playback. Sustained playback and phone battery savings still need device testing.
+            The PC now runs full Anime4K A+A HQ with 1080p/4K output. In the player, open Playback source to use the PC for downloaded episodes or save an enhanced copy back to the phone. Originals stay intact; the PC retains work for reuse. Keep the app open during transfers. Public HTTPS MP4 or verified phone MP4 uploads up to 1 GiB are supported; offline HLS conversion depends on iOS. Sustained playback, large transfers, and battery savings still need device testing.
 
             Use the accompanying `.sha256` file to verify the download with `shasum -a 256 -c <filename>.sha256`.
         run: |

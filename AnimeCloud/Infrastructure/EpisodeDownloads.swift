@@ -15,6 +15,8 @@ struct EpisodeDownload: Codable, Identifiable {
     var transferID = UUID()
     var status: Status = .preparing
     var relativePath: String?
+    var enhancedRelativePath: String?
+    var enhancedResolution: String?
     var isHLS = false
     var failure: String?
 }
@@ -192,10 +194,38 @@ final class EpisodeDownloads: NSObject, ObservableObject {
         }
     }
 
-    func localURL(for episodeID: String) -> URL? {
+    func originalURL(for episodeID: String) -> URL? {
         guard let record = records[episodeID], record.status == .ready,
               let url = mediaURL(for: record), FileManager.default.fileExists(atPath: url.path) else { return nil }
         return url
+    }
+
+    func enhancedURL(for episodeID: String) -> URL? {
+        guard let record = records[episodeID], let path = record.enhancedRelativePath else { return nil }
+        let url = directory.appending(path: path)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    func localURL(for episodeID: String) -> URL? {
+        originalURL(for: episodeID) ?? enhancedURL(for: episodeID)
+    }
+
+    func storeEnhancedCopy(_ file: URL, anime: Anime, episode: Episode, position: Int, resolution: String) throws {
+        if let record = records[episode.id], record.status != .ready {
+            throw HomePCError.message("Wait for the original episode download to finish first.")
+        }
+        try prepareDirectory()
+        var record = records[episode.id] ?? EpisodeDownload(anime: anime, episode: episode,
+            catalogPosition: position, finalCanonEpisode: nil)
+        let oldPath = record.enhancedRelativePath
+        let path = UUID().uuidString + "-enhanced.mp4"
+        try FileManager.default.moveItem(at: file, to: directory.appending(path: path))
+        record.enhancedRelativePath = path
+        record.enhancedResolution = resolution
+        record.status = .ready
+        save(record)
+        if let oldPath { try? FileManager.default.removeItem(at: directory.appending(path: oldPath)) }
+        saveArtwork(for: anime)
     }
 
     func exportVideos(_ episodeIDs: [String], to directory: URL) async throws -> URL {
@@ -397,6 +427,10 @@ final class EpisodeDownloads: NSObject, ObservableObject {
     private func deleteMedia(for record: EpisodeDownload) throws {
         if let url = mediaURL(for: record), FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
+        }
+        if let path = record.enhancedRelativePath {
+            let enhanced = directory.appending(path: path)
+            if FileManager.default.fileExists(atPath: enhanced.path) { try FileManager.default.removeItem(at: enhanced) }
         }
     }
 

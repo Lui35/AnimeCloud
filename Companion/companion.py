@@ -30,7 +30,22 @@ from qrcode.image.svg import SvgPathFillImage
 
 SEGMENT_SECONDS = 6
 MAX_SOURCE_BYTES = 1024 ** 3
-MAX_CACHE_BYTES = 2 * 1024 ** 3
+MAX_CACHE_BYTES = 8 * 1024 ** 3
+MAX_LIBRARY_BYTES = 20 * 1024 ** 3
+AA_HQ_SHADERS = (
+    "Restore/Anime4K_Clamp_Highlights.glsl",
+    "Restore/Anime4K_Restore_CNN_VL.glsl",
+    "Upscale/Anime4K_Upscale_CNN_x2_VL.glsl",
+    "Restore/Anime4K_Restore_CNN_M.glsl",
+    "Upscale/Anime4K_AutoDownscalePre_x2.glsl",
+    "Upscale/Anime4K_AutoDownscalePre_x4.glsl",
+    "Upscale/Anime4K_Upscale_CNN_x2_M.glsl",
+)
+
+
+def write_shader(cache):
+    root = Path(__file__).resolve().parents[1] / "ThirdParty/anime4k-metal/Anime4KMetalCore/Resources/glsl"
+    (cache / "anime4k.glsl").write_text("\n".join((root / name).read_text() for name in AA_HQ_SHADERS))
 SESSION_TTL = 1800
 
 
@@ -133,7 +148,7 @@ def keep_awake():
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
 
 
-def probe(ffprobe, source):
+def probe(ffprobe, source, resolution=1080):
     result = subprocess.run([ffprobe, '-v', 'error', '-protocol_whitelist', 'file',
                              '-f', 'mov', '-show_format', '-show_streams', '-of', 'json', str(source)],
                             capture_output=True, timeout=30, check=True)
@@ -148,7 +163,7 @@ def probe(ffprobe, source):
     width, height = int(video['width']), int(video['height'])
     if not (0 < width <= 8192 and 0 < height <= 8192):
         raise ValueError('Unsupported video dimensions.')
-    scale = min(1920 / width, 1080 / height)
+    scale = min((resolution * 16 / 9) / width, resolution / height)
     return duration, max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2)
 
 
@@ -163,7 +178,8 @@ def segment_command(ffmpeg, source, output, index, duration, width, height, soft
     else:
         command += ['-vf', f'format=yuv420p,hwupload,libplacebo=w={width}:h={height}:custom_shader_path=anime4k.glsl,'
                     'hwdownload,format=yuv420p,setsar=1',
-                    '-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '19', '-b:v', '8M', '-maxrate', '12M', '-bufsize', '24M']
+                    '-c:v', 'h264_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', '17', '-b:v', '24M' if height > 1080 else '12M',
+                    '-maxrate', '40M' if height > 1080 else '20M', '-bufsize', '80M' if height > 1080 else '40M']
     # Independent TS files use explicit playlist discontinuities, including after seeks.
     command += ['-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-ac', '2',
                 '-sn', '-dn', '-metadata', 'title=', '-f', 'mpegts', str(output)]
@@ -171,27 +187,44 @@ def segment_command(ffmpeg, source, output, index, duration, width, height, soft
 
 
 class Session:
-    def __init__(self, app, source_url):
+    def __init__(self, app, source_url, episode=None, resolution=1080, digest=None):
         self.app = app
-        self.id = secrets.token_urlsafe(24)
-        self.directory = Path(tempfile.mkdtemp(prefix='episode-', dir=app.cache))
+        self.resolution = resolution
+        self.digest = digest
+        identity = (episode or source_url) + ':' + str(resolution) + ':aahq-v1:' + str(app.software)
+        self.id = hashlib.sha256(identity.encode()).hexdigest()
+        self.directory = app.library / self.id
+        self.directory.mkdir(parents=True, exist_ok=True)
         self.source = self.directory / 'source.mp4'
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
-        self.status = 'preparing'
+        self.status = 'awaiting-upload' if source_url == 'upload' and not self.source.exists() else 'preparing'
         self.error = None
         self.touched = time.monotonic()
         self.duration = 0
         self.process = None
         self.width = self.height = 0
+        self.export_status = 'ready' if (self.directory / 'enhanced.mp4').exists() else 'idle'
+        self.export_progress = 0
+        self.export_error = None
+        self.export_worker = None
         self.worker = threading.Thread(target=self.prepare, args=(source_url,), daemon=True)
-        self.worker.start()
+        if self.status != 'awaiting-upload':
+            self.worker.start()
 
     def prepare(self, source_url):
         try:
             with keep_awake():
-                download_source(source_url, self.source, self.cancelled)
-                self.duration, self.width, self.height = probe(self.app.ffprobe, self.source)
+                if not self.source.exists():
+                    self.app.check_space(MAX_SOURCE_BYTES)
+                    temporary = self.source.with_suffix('.partial')
+                    try:
+                        download_source(source_url, temporary, self.cancelled)
+                        probe(self.app.ffprobe, temporary, self.resolution)
+                        temporary.replace(self.source)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                self.duration, self.width, self.height = probe(self.app.ffprobe, self.source, self.resolution)
                 self.status = 'ready'
         except Exception as error:
             self.error = str(error) if isinstance(error, ValueError) else 'The PC could not prepare this source. Check the source and FFmpeg installation.'
@@ -210,15 +243,14 @@ class Session:
     def segment(self, index):
         if self.status != 'ready' or not 0 <= index < math.ceil(self.duration / SEGMENT_SECONDS):
             raise ValueError('Segment is not available.')
-        with self.lock, keep_awake():
+        with self.lock, self.app.render_lock, keep_awake():
             if self.cancelled.is_set():
                 raise ValueError('Session stopped.')
             target = self.directory / f'{index}.ts'
             if not target.exists():
+                self.app.check_space(64 * 1024 ** 2)
                 if sum(p.stat().st_size for p in self.directory.iterdir() if p.is_file()) > MAX_CACHE_BYTES:
-                    # Cache may be regenerated after a seek; retain only the source.
-                    for cached in self.directory.glob('*.ts'):
-                        cached.unlink(missing_ok=True)
+                    raise ValueError('This episode exceeds the 8 GiB PC storage limit.')
                 temporary = target.with_suffix('.partial')
                 length = min(SEGMENT_SECONDS, self.duration - index * SEGMENT_SECONDS)
                 command = segment_command(self.app.ffmpeg, self.source, temporary, index, length,
@@ -244,9 +276,87 @@ class Session:
                 except (subprocess.SubprocessError, OSError):
                     temporary.unlink(missing_ok=True)
                     raise ValueError('Enhancement failed. Check NVIDIA drivers, NVENC, Vulkan and FFmpeg libplacebo support.') from None
-            if target.stat().st_size > 32 * 1024 ** 2:
+            if target.stat().st_size > 64 * 1024 ** 2:
                 raise ValueError('Segment exceeds the prototype size limit.')
             return target.read_bytes()
+
+    def upload(self, stream, length):
+        with self.lock, keep_awake():
+            if self.status != 'awaiting-upload' or self.cancelled.is_set():
+                raise ValueError('This session does not need an upload.')
+            self.app.check_space(length)
+            temporary = self.source.with_suffix('.partial')
+            digest = hashlib.sha256()
+            remaining = length
+            try:
+                with temporary.open('wb') as output:
+                    while remaining:
+                        block = stream.read(min(256 * 1024, remaining))
+                        if not block or self.cancelled.is_set():
+                            raise ValueError('Upload interrupted. Try again.')
+                        digest.update(block)
+                        output.write(block)
+                        remaining -= len(block)
+                if digest.hexdigest() != self.digest:
+                    raise ValueError('Upload checksum did not match. Try again.')
+                with temporary.open('rb') as source:
+                    if source.read(8)[4:8] != b'ftyp':
+                        raise ValueError('Upload an MP4 video.')
+                self.duration, self.width, self.height = probe(self.app.ffprobe, temporary, self.resolution)
+                temporary.replace(self.source)
+                self.status = 'ready'
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def export(self):
+        with self.lock:
+            if self.status != 'ready':
+                raise ValueError('Wait for the episode to finish preparing.')
+            if self.export_status in ('rendering', 'ready'):
+                return
+            self.export_status = 'rendering'
+            self.export_error = None
+            self.export_worker = threading.Thread(target=self.render_export, daemon=True)
+            self.export_worker.start()
+
+    def render_export(self):
+        temporary = self.directory / 'enhanced.partial'
+        try:
+            count = math.ceil(self.duration / SEGMENT_SECONDS)
+            for index in range(count):
+                self.segment(index)
+                self.export_progress = (index + 1) / (count + 1)
+            with self.lock, self.app.render_lock, keep_awake():
+                self.app.check_space(sum(p.stat().st_size for p in self.directory.glob('*.ts')))
+                manifest = self.directory / 'segments.txt'
+                manifest.write_text(''.join(f"file '{index}.ts'\nduration {min(SEGMENT_SECONDS, self.duration - index * SEGMENT_SECONDS):.6f}\n" for index in range(count)))
+                command = [self.app.ffmpeg, '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file',
+                           '-f', 'concat', '-safe', '1', '-i', str(manifest),
+                           '-protocol_whitelist', 'file', '-f', 'mov', '-i', str(self.source),
+                           '-map', '0:v:0', '-map', '1:a:0?', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
+                           '-t', str(self.duration), '-movflags', '+faststart', '-f', 'mp4', str(temporary)]
+                process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.process = process
+                try:
+                    process.wait(timeout=600)
+                    if process.returncode or self.cancelled.is_set():
+                        raise ValueError('Could not finish the enhanced file.')
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                    self.process = None
+                duration, _, _ = probe(self.app.ffprobe, temporary)
+                if abs(duration - self.duration) > max(2, count * .06):
+                    raise ValueError('Enhanced file duration did not match the original.')
+                temporary.replace(self.directory / 'enhanced.mp4')
+                self.export_progress = 1
+                self.export_status = 'ready'
+        except Exception as error:
+            self.export_status = 'failed'
+            self.export_error = str(error) if isinstance(error, ValueError) else 'PC export failed. Check storage and FFmpeg.'
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def stop(self):
         self.cancelled.set()
@@ -256,17 +366,27 @@ class Session:
                 process.terminate()
             except OSError:
                 pass
-        self.worker.join(timeout=25)
-        with self.lock:
-            shutil.rmtree(self.directory, ignore_errors=True)
+        if self.worker.is_alive():
+            self.worker.join(timeout=25)
+        if self.export_worker and self.export_worker.is_alive():
+            self.export_worker.join(timeout=25)
+        # Finished media and source files intentionally survive disconnects/restarts.
 
 
 class Companion:
-    def __init__(self, ffmpeg, ffprobe, cache, software=False):
+    def __init__(self, ffmpeg, ffprobe, cache, software=False, library=None):
         self.ffmpeg, self.ffprobe, self.cache, self.software = ffmpeg, ffprobe, cache, software
+        self.library = (library or cache / 'library').expanduser().resolve()
+        self.library.mkdir(parents=True, exist_ok=True)
+        self.render_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
         self.session = None
         self.lock = threading.Lock()
+
+    def check_space(self, needed):
+        used = sum(p.stat().st_size for p in self.library.rglob('*') if p.is_file())
+        if used + needed > MAX_LIBRARY_BYTES or shutil.disk_usage(self.library).free < needed + 256 * 1024 ** 2:
+            raise ValueError('PC library storage is full (20 GiB limit). Remove old episode folders from the library and try again.')
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -302,9 +422,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         app = self.server.app
         if self.path == '/v1/status':
-            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1})
+            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ'})
             return
-        match = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)(?:/(index\.m3u8|\d+\.ts))?', self.path)
+        match = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)(?:/(index\.m3u8|\d+\.ts|enhanced\.mp4))?', self.path)
         with app.lock:
             session = app.session
             if not match or not session or match[1] != session.id or session.cancelled.is_set():
@@ -313,9 +433,22 @@ class Handler(BaseHTTPRequestHandler):
             session.touched = time.monotonic()
         try:
             if match[2] is None:
-                self.reply(200, {'id': session.id, 'status': session.status, 'error': session.error, 'duration': session.duration})
+                self.reply(200, {'id': session.id, 'status': session.status, 'error': session.error, 'duration': session.duration, 'exportStatus': session.export_status,
+                                 'exportProgress': session.export_progress, 'exportError': session.export_error})
             elif session.status != 'ready':
                 self.reply(409, {'error': session.error or 'Episode is still preparing.'})
+            elif match[2] == 'enhanced.mp4':
+                if session.export_status != 'ready':
+                    self.reply(409, {'error': 'The enhanced copy is still rendering.'})
+                    return
+                file = session.directory / 'enhanced.mp4'
+                self.send_response(200)
+                self.send_header('Content-Type', 'video/mp4')
+                self.send_header('Content-Length', str(file.stat().st_size))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                with file.open('rb') as source:
+                    shutil.copyfileobj(source, self.wfile, 256 * 1024)
             elif match[2] == 'index.m3u8':
                 self.reply(200, session.playlist(), 'application/vnd.apple.mpegurl')
             else:
@@ -325,6 +458,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.authorized():
+            return
+        export = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)/export', self.path)
+        if export:
+            with self.server.app.lock:
+                session = self.server.app.session
+                if not session or session.id != export[1]:
+                    self.reply(404, {'error': 'Session expired.'})
+                    return
+                try:
+                    session.export()
+                    self.reply(202, {'status': session.export_status})
+                except ValueError as error:
+                    self.reply(409, {'error': str(error)})
             return
         if self.path != '/v1/sessions':
             self.reply(404, {'error': 'Unknown endpoint.'})
@@ -337,18 +483,57 @@ class Handler(BaseHTTPRequestHandler):
             source = body['source']
             if not isinstance(source, str):
                 raise ValueError('Invalid source.')
-            public_source(source)
+            resolution = int(body.get('resolution', '1080'))
+            episode = body.get('episode')
+            digest = body.get('sha256')
+            if resolution not in (1080, 2160) or (episode is not None and (not isinstance(episode, str) or not 1 <= len(episode) <= 512)):
+                raise ValueError('Invalid episode or resolution.')
+            if source == 'upload':
+                if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+                    raise ValueError('Upload requires a SHA-256 checksum.')
+            elif source != 'cached':
+                public_source(source)
+            elif not episode:
+                raise ValueError('A cached episode needs its ID.')
+            identity = (episode or source) + ':' + str(resolution) + ':aahq-v1:' + str(self.server.app.software)
+            session_id = hashlib.sha256(identity.encode()).hexdigest()
+            if source == 'cached' and not (self.server.app.library / session_id / 'source.mp4').exists():
+                self.reply(200, {'status': 'missing'})
+                return
             with self.server.app.lock:
                 previous = self.server.app.session
+                if previous and previous.id == session_id and not previous.cancelled.is_set() and previous.status != 'failed':
+                    self.reply(200, {'id': previous.id, 'status': previous.status})
+                    return
+                if previous and previous.export_status == 'rendering':
+                    self.reply(409, {'error': 'The PC is saving another enhanced episode. Wait for it to finish.'})
+                    return
                 if previous:
-                    previous.cancelled.set()
-                session = Session(self.server.app, source)
+                    previous.stop()
+                session = Session(self.server.app, source, episode, resolution, digest)
                 self.server.app.session = session
-            if previous:
-                threading.Thread(target=previous.stop, daemon=True).start()
-            self.reply(201, {'id': session.id})
+            self.reply(201, {'id': session.id, 'status': session.status})
         except (ValueError, KeyError, TypeError, OSError):
-            self.reply(400, {'error': 'Use a public HTTPS MP4 source (up to 1 GiB). Private addresses and other protocols are blocked.'})
+            self.reply(400, {'error': 'Use a public HTTPS MP4 or a verified MP4 upload (up to 1 GiB), and 1080p or 4K output.'})
+
+    def do_PUT(self):
+        if not self.authorized():
+            return
+        match = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)/source', self.path)
+        with self.server.app.lock:
+            session = self.server.app.session
+            if not match or not session or session.id != match[1]:
+                self.reply(404, {'error': 'Session expired.'})
+                return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if self.headers.get('Transfer-Encoding') or not 0 < length <= MAX_SOURCE_BYTES:
+                raise ValueError('MP4 uploads must be between 1 byte and 1 GiB.')
+            self.connection.settimeout(600)
+            session.upload(self.rfile, length)
+            self.reply(200, {'status': session.status})
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            self.reply(422, {'error': str(error) if isinstance(error, ValueError) else 'Upload failed. Try again.'})
 
     def do_DELETE(self):
         if not self.authorized():
@@ -357,6 +542,9 @@ class Handler(BaseHTTPRequestHandler):
             session = self.server.app.session
             if not session or self.path != '/v1/sessions/' + session.id:
                 self.reply(404, {'error': 'Session not found.'})
+                return
+            if session.export_status == 'rendering':
+                self.reply(200, {'detached': True})
                 return
             self.server.app.session = None
         session.stop()
@@ -392,12 +580,13 @@ def hardware_check(ffmpeg, cache):
     source = cache / 'check.mp4'
     output = cache / 'check.ts'
     try:
-        subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=24',
-                        '-t', '1', '-c:v', 'mpeg4', str(source)], capture_output=True, timeout=30, check=True)
-        started = time.monotonic()
-        subprocess.run(segment_command(ffmpeg, source, output, 0, 1, 1920, 1080, False),
-                       cwd=cache, capture_output=True, timeout=90, check=True)
-        print(f'NVIDIA + Anime4K smoke check passed in {time.monotonic() - started:.1f}s (not a sustained playback benchmark).')
+        subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=24',
+                        '-t', '6', '-c:v', 'mpeg4', str(source)], capture_output=True, timeout=30, check=True)
+        for width, height in ((1920, 1080), (3840, 2160)):
+            started = time.monotonic()
+            subprocess.run(segment_command(ffmpeg, source, output, 0, 6, width, height, False),
+                           cwd=cache, capture_output=True, timeout=180, check=True)
+            print(f'A+A HQ {height}p 6-second synthetic 1080p clip processed in {time.monotonic() - started:.1f}s (includes shader startup; test real episodes too).', flush=True)
     except subprocess.SubprocessError:
         raise ValueError('The NVIDIA + Anime4K smoke check failed. Update NVIDIA drivers and verify FFmpeg has working Vulkan, libplacebo and h264_nvenc support.') from None
     finally:
@@ -407,6 +596,7 @@ def hardware_check(ffmpeg, cache):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--library', type=Path, default=Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'AnimeCloud' / 'library')
     parser.add_argument('--host', help='PC LAN IPv4 address; defaults to the primary network adapter')
     parser.add_argument('--port', default=47991, type=int)
     parser.add_argument('--ffmpeg', default='ffmpeg')
@@ -437,15 +627,14 @@ def main():
             parser.error('FFmpeg must include libplacebo and h264_nvenc. See README.md.')
     with tempfile.TemporaryDirectory(prefix='animecloud-pc-') as temporary:
         cache = Path(temporary)
-        shader = Path(__file__).resolve().parents[1] / 'ThirdParty/anime4k-metal/Anime4KMetalCore/Resources/glsl/Upscale/Anime4K_Upscale_CNN_x2_M.glsl'
         if not args.software_test:
-            shutil.copyfile(shader, cache / 'anime4k.glsl')
+            write_shader(cache)
             try:
                 hardware_check(args.ffmpeg, cache)
             except ValueError as error:
                 parser.error(str(error))
         cert_path, key_path, fingerprint = certificate(cache)
-        app = Companion(args.ffmpeg, args.ffprobe, cache, args.software_test)
+        app = Companion(args.ffmpeg, args.ffprobe, cache, args.software_test, args.library)
         server = ThreadingHTTPServer((args.host, args.port), Handler)
         server.app = app
         server.timeout = 1
@@ -454,7 +643,8 @@ def main():
         context.load_cert_chain(cert_path, key_path)
         server.socket = context.wrap_socket(server.socket, server_side=True)
         pairing = 'animecloud-pc://pair?' + urlencode(dict(host=args.host, port=args.port, fingerprint=fingerprint, token=app.token))
-        print('\nAnimeCloud Home PC — experimental ' + ('SOFTWARE TRANSPORT TEST' if args.software_test else 'NVIDIA + Anime4K'))
+        print('\nAnimeCloud Home PC — experimental ' + ('SOFTWARE TRANSPORT TEST' if args.software_test else 'NVIDIA + Anime4K A+A HQ'))
+        print(f'Persistent PC library: {app.library} (20 GiB limit)')
         print('Keep this window open. Pairing changes after every restart.\n')
         print('On iPhone: You → Home PC enhancement → paste this private pairing link:\n')
         print(pairing + '\n', flush=True)
@@ -469,7 +659,7 @@ def main():
             while True:
                 server.handle_request()
                 with app.lock:
-                    expired = app.session if app.session and time.monotonic() - app.session.touched > SESSION_TTL else None
+                    expired = app.session if app.session and app.session.export_status != 'rendering' and time.monotonic() - app.session.touched > SESSION_TTL else None
                     if expired:
                         app.session = None
                 if expired:

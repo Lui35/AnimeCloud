@@ -76,4 +76,81 @@ final class HomePCTests: XCTestCase {
         XCTAssertTrue(backwardSeek)
         XCTAssertEqual(player.currentTime().seconds, 2, accuracy: 0.2)
     }
+    @MainActor
+    func testEnhancedCopyPreservesOriginalAndSurvivesReload() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let name = "HomePCCopyTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let anime = Anime(id: "series", name: "Series")
+        let episode = Episode(id: "episode", name: "Episode 1")
+        let original = directory.appending(path: "original.mp4")
+        try Data("original".utf8).write(to: original)
+        let record = EpisodeDownload(anime: anime, episode: episode, catalogPosition: 0,
+            finalCanonEpisode: nil, status: .ready, relativePath: "original.mp4")
+        defaults.set(try JSONEncoder().encode([episode.id: record]), forKey: "downloads.episodes")
+        let downloads = EpisodeDownloads(api: .live, defaults: defaults, directory: directory)
+        let enhanced = directory.appending(path: "incoming.mp4")
+        try Data("enhanced".utf8).write(to: enhanced)
+        try downloads.storeEnhancedCopy(enhanced, anime: anime, episode: episode, position: 0, resolution: "2160")
+        XCTAssertEqual(try Data(contentsOf: original), Data("original".utf8))
+        let saved = try XCTUnwrap(downloads.enhancedURL(for: episode.id))
+        XCTAssertEqual(try Data(contentsOf: saved), Data("enhanced".utf8))
+        XCTAssertEqual(downloads.originalURL(for: episode.id), original)
+        let reloaded = EpisodeDownloads(api: .live, defaults: defaults, directory: directory)
+        XCTAssertEqual(reloaded.enhancedURL(for: episode.id), saved)
+        XCTAssertEqual(reloaded.records[episode.id]?.enhancedResolution, "2160")
+        let replacement = directory.appending(path: "replacement.mp4")
+        try Data("replacement".utf8).write(to: replacement)
+        try reloaded.storeEnhancedCopy(replacement, anime: anime, episode: episode, position: 0, resolution: "1080")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: saved.path))
+        XCTAssertEqual(try Data(contentsOf: original), Data("original".utf8))
+        try reloaded.removeAll(forAnimeID: anime.id)
+        XCTAssertNil(reloaded.enhancedURL(for: episode.id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+        let onlyEnhanced = directory.appending(path: "only-enhanced.mp4")
+        try Data("offline".utf8).write(to: onlyEnhanced)
+        try reloaded.storeEnhancedCopy(onlyEnhanced, anime: anime, episode: episode, position: 0, resolution: "1080")
+        XCTAssertNil(reloaded.originalURL(for: episode.id))
+        XCTAssertNotNil(reloaded.localURL(for: episode.id))
+    }
+
+    @MainActor
+    func testUploadedEpisodeCanBeSavedOfflineIfFixtureRunning() async throws {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:47990/pairing")!)
+        request.timeoutInterval = 1
+        let data: Data
+        do { data = try await URLSession.shared.data(for: request).0 }
+        catch { throw XCTSkip("Local companion fixture is not running.") }
+        let info = try JSONDecoder().decode([String: String].self, from: data)
+        let pairing = try HomePCPairing(link: XCTUnwrap(info["link"]))
+        let (source, _) = try await URLSession.shared.download(from: URL(string: "http://127.0.0.1:47990/sample.mp4")!)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let playback = try await HomePCPlayback.create(source: source, pairing: pairing, episodeID: "uploaded-offline-test")
+        defer { playback.stop() }
+        _ = try await playback.prepare()
+        _ = try await playback.client.json("/v1/sessions/\(playback.id)/export", method: "POST")
+        for _ in 0..<180 {
+            let status = try await playback.client.json("/v1/sessions/\(playback.id)")
+            if status.exportStatus == "failed" { XCTFail(status.exportError ?? "Export failed"); return }
+            if status.exportStatus == "ready" {
+                let file = try await playback.client.download(id: playback.id)
+                defer { try? FileManager.default.removeItem(at: file) }
+                let asset = AVURLAsset(url: file)
+                let playable = try await asset.load(.isPlayable)
+                XCTAssertTrue(playable)
+                let duration = try await asset.load(.duration).seconds
+                XCTAssertEqual(duration, 18, accuracy: 0.25)
+                let cached = try await HomePCPlayback.cached(episodeID: "uploaded-offline-test", pairing: pairing, resolution: "1080")
+                XCTAssertEqual(cached?.id, playback.id)
+                cached?.stop()
+                return
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        XCTFail("PC export did not finish.")
+    }
+
 }

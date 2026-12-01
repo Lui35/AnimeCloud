@@ -1,95 +1,65 @@
-# AnimeCloud Home PC — experimental prototype
+# AnimeCloud Home PC · A+A HQ preview
 
-This companion runs on a Windows PC with an NVIDIA GPU. The iPhone sends an episode source to the PC; the PC downloads it, enhances requested six-second sections with Anime4K, and returns H.264/AAC HLS over encrypted local-network connections. The standard iOS player handles controls, seeking and watch progress. On-phone Anime4K is disabled for PC streams.
-
-The PC can remain off while developing the iOS app. It must be on, connected to the same reachable home network, and running the companion for Windows testing and every PC-enhanced viewing session. Ethernet on the PC is useful; the phone can use Wi-Fi.
+Windows/NVIDIA enhances episodes with the complete Anime4K **Mode A+A HQ** shader chain and streams H.264/AAC HLS to the paired iPhone over your home network. Downloaded phone episodes can be sent to the PC, and enhanced MP4 copies can be saved back to the phone without replacing the originals.
 
 ## Windows setup
 
-1. Extract the `AnimeCloud-HomePC-Preview.zip` package on the PC, or copy this repository including `Companion` and `ThirdParty` (the shader keeps its existing MIT notice).
-2. Install Python 3.11+ from [python.org](https://www.python.org/downloads/windows/) with the Python launcher (`py`).
-3. Update the NVIDIA driver. Install a Windows FFmpeg build containing **libplacebo**, **Vulkan**, **h264_nvenc**, **ffprobe**, and **libx264**. The [FFmpeg download page](https://ffmpeg.org/download.html#build-windows) links Windows build providers. Some minimal builds omit libplacebo. Add the build's `bin` directory to your user PATH, or supply `--ffmpeg` and `--ffprobe` absolute paths below.
-4. Open `Companion/Start-Companion.cmd`, or in PowerShell open the package's `Companion` directory and run:
+1. Install Python 3.11+ from python.org and current NVIDIA drivers.
+2. Install a full Windows FFmpeg build containing Vulkan, libplacebo, h264_nvenc, ffprobe and libx264. The [FFmpeg download page](https://ffmpeg.org/download.html#build-windows) links build providers. Gyan's full FFmpeg 9.1 build worked with the RTX 5070 Ti in the first preview.
+3. Extract the complete companion ZIP, keeping Companion and ThirdParty together. Run **Companion/Start-Companion.cmd**. It creates a virtual environment and installs cryptography and qrcode from PyPI.
+4. The companion tests six seconds of synthetic 1080p video through A+A HQ at both 1080p and 4K. Reported times include initialization/shader compilation; they do not establish sustained real-episode performance.
+5. Allow the virtual environment's Python through Windows Firewall on **Private networks only** if prompted. Any manual inbound rule should permit TCP 47991 only for that executable and the local subnet. Do not forward router ports.
+6. Keep the terminal open. A private QR page opens locally in your browser. On iPhone, open **You → Home PC enhancement → Scan PC QR code**, scan, then tap **Pair PC**. Pasting the link is also supported.
+7. Choose **1080p** or **4K** under **PC output**. Resolution preserves aspect ratio within 1920×1080 or 3840×2160. The PC preset is A+A HQ in either case.
 
-   ```powershell
-   .\Start-Companion.ps1
-   ```
+The PC must be on and reachable on the same home network for PC playback and transfers. Active processing requests Windows to stay awake. Ethernet for the PC is useful. Saved phone copies play with the PC off.
 
-   If your normal script policy blocks it, run this invocation from that directory:
-
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-Companion.ps1
-   ```
-
-   This invocation changes the policy for that process only. The launcher creates a local virtual environment and installs the certificate-generation dependency; it does not install FFmpeg or change firewall/router settings.
-
-5. Allow the virtual environment's Python executable through Windows Defender Firewall on **Private networks only** if prompted. If necessary, add an inbound TCP rule for that executable and port **47991**, scoped to the local subnet and Private profile. Do not open router ports.
-6. The companion checks for required FFmpeg components and runs a one-second NVIDIA/Anime4K smoke check. Once it prints a pairing link, it opens a private QR pairing page in your browser. Keep the terminal window open and the PC awake. If the browser does not open, open the local pairing.html path printed in the terminal. This check is not a sustained performance benchmark.
-7. In the new iPhone build, open **You → Home PC enhancement**, tap **Scan PC QR code**, allow camera access, scan the PC pairing page, then tap **Pair PC**. You can also privately paste the complete pairing link. Pairing verifies and pins the PC's certificate and saves the credentials in the iPhone Keychain. No Windows account login or certificate installation on iOS is needed.
-8. Turn on **Use Home PC for streamed episodes**, close settings, and open an episode. The PC first downloads the source, then streams enhanced sections as requested. Downloaded episodes on the phone continue using local playback.
-
-If the wrong network adapter is selected, find the PC's home-network IPv4 address with `ipconfig` and run:
+Advanced launch:
 
 ```powershell
-.\Start-Companion.ps1 --host 192.168.1.20
+.\Start-Companion.ps1 --host 192.168.1.20 --port 47991
+.\Start-Companion.ps1 --library D:\AnimeCloudLibrary
+.\Start-Companion.ps1 --ffmpeg C:\ffmpeg\bin\ffmpeg.exe --ffprobe C:\ffmpeg\bin\ffprobe.exe
 ```
 
-Explicit FFmpeg paths are also supported:
+## Playback and offline copies
 
-```powershell
-.\Start-Companion.ps1 --ffmpeg 'C:\Tools\ffmpeg\bin\ffmpeg.exe' --ffprobe 'C:\Tools\ffmpeg\bin\ffprobe.exe'
-```
+Open an episode, leave full screen if needed, and tap **Playback source** (two overlapping rectangles):
 
-The pairing link is private access to this running companion. It changes on every restart. Keep it out of screenshots, chats and logs. Restarting revokes all old credentials; pair the phone again with the new link. **Forget PC** deletes the phone's stored pairing. Stop the companion with Ctrl+C.
+- **Play original download / stream** keeps the existing playback path.
+- **Play enhanced on PC · A+A HQ** uses the paired PC even when the phone has an original download. Direct MP4 downloads upload once with SHA-256 verification; offline HLS downloads are converted to MP4 using the app's existing export support where iOS permits it. If conversion is unavailable, the original remains playable.
+- **Save enhanced copy to phone** renders all sections, assembles an MP4 using the original audio timeline, and transfers it to the phone. The app checks playability and duration before storing it separately from the original. Keep the app open for the transfer. PC rendering progress is shown; transfer/verification is indeterminate.
+- **Play saved enhanced copy** plays the local enhanced file with phone Anime4K disabled. Copies also appear in Downloads. If an original download is present, ordinary opening still plays it until you select the enhanced copy.
 
-## First hardware test
+Cancelling the save sheet cancels the phone transfer. Rendering already started on the PC may finish there. Reopen the same episode and output resolution to reuse the result. Only one active PC episode/export is supported; starting a different episode while an export runs returns a busy message. There is no batch queue yet.
 
-Use a short episode or clip first. Confirm:
+## Quality and storage
 
-- Initial playback, audio sync, and burned-in Arabic subtitles.
-- Seek forward into an unprocessed section, then backward. Compare the episode position and saved resume point.
-- Watch across several six-second boundaries for gaps or audio drift.
-- Switch to **Use original video** using the desktop-computer button, preserving the episode position.
-- Close the player and confirm the temporary episode directory is removed; open the next episode.
-- Disconnect Wi-Fi or stop the companion and check that original playback remains available.
-- Compare picture quality and phone battery/temperature against original video and local Anime4K during a longer session. No performance or battery improvement is measured yet.
+The shader order matches the [official Anime4K A+A HQ preset](https://raw.githubusercontent.com/bloc97/Anime4K/master/md/Template/GLSL_Windows_High-end/input.conf): highlight clamp → Restore CNN VL → Upscale CNN x2 VL → Restore CNN M → conditional downscale stages → Upscale CNN x2 M. Restoration can operate at native resolution; upscaling stages retain Anime4K's conditions. This is not two blind 2× enlargements.
 
-## Preview limits
+Encoding uses NVIDIA H.264 NVENC p6, VBR CQ 17. Targets/maxima are 12/20 Mbps for 1080p and 24/40 Mbps for 4K. These are lossy copies; source quality, screen size and Wi-Fi affect the benefit. Decoding is on the CPU, enhancement on Vulkan/NVIDIA and encoding on NVENC, with intermediate GPU/CPU copies.
 
-- QR or pasted-link pairing; no Bonjour discovery, Windows tray app, bundled installer, automatic startup, remote Internet access or Wake-on-LAN yet.
-- Public **HTTPS direct MP4** sources only, up to **1 GiB** and **4 hours**. No HLS inputs, HTTP source URLs, extra source cookies/headers, DRM or external subtitle tracks. Burned-in subtitles stay in the picture. Unsupported sources offer original playback.
-- The complete original file downloads to a temporary PC directory before playback. This keeps the initial prototype's media tools away from arbitrary network URLs and gives seeking a stable local source, at the cost of startup delay. The next transport improvement is a validated range proxy so playback can start before the full download finishes.
-- One active episode at a time. Opening a new session replaces the previous session. Requests retain a session for 30 minutes after the last access; long pauses can require reopening playback.
-- One fixed Anime4K x2 M shader and a maximum 1920×1080 output box preserving source aspect ratio. No device benchmark, adaptive bitrate, selectable PC presets or 4K output. A six-second section must process fast enough to keep ahead of playback; The startup smoke check passes on an RTX 5070 Ti; sustained playback speed still needs measurement.
-- Decoding currently uses the PC CPU; enhancement uses Vulkan on an NVIDIA device and encoding uses NVENC, with an intermediate GPU-to-CPU copy. This is not a zero-copy pipeline.
-- Each segment is independently encoded with an HLS discontinuity. Seamless boundaries and long-session audio sync require real-device testing.
-- The app keeps a 24-second preferred player buffer. Seeking may wait while the PC generates the target section. The PC segment cache is bounded, and closing/stopping a session removes its temporary files. A crash can leave a temporary directory under the OS temp folder.
-- AirPlay to a separate receiver is disabled for PC streams; the receiver cannot access the phone's loopback server. Picture in Picture and background playback need physical-device checks.
+The PC library is **%LOCALAPPDATA%\AnimeCloud\library**, or the `--library` directory. Sources, generated sections and finished MP4s survive session closure and companion restarts. Episode ID + output resolution + recipe version identifies reusable work. Pairing credentials do not persist there. The library has a **20 GiB** limit and each episode's working files an **8 GiB** limit; exports also need room for the assembled copy. Storage exhaustion returns an error. No automatic eviction occurs. To reclaim space, stop the companion and remove old episode folders in this library. Phone downloads remain independent.
 
-## Transport and source restrictions
+The phone stores enhanced copies alongside download records and retains originals. Removing an episode or its anime from Downloads removes both local versions. Saving another enhanced version replaces only the previous enhanced copy after validation.
 
-All phone-to-PC API/media traffic uses TLS with an exact SHA-256 certificate pin established by the private pairing link. Every PC endpoint requires a bearer credential. The iPhone exposes a random-path HTTP media bridge bound to **127.0.0.1 only**, fetching upstream media through the pinned TLS client; credentials and cleartext media are not transmitted across the LAN. The HLS playlist uses relative URLs, with no credentials in media URLs.
+## Boundaries and validation
 
-Source fetches validate every redirect, reject private/reserved/multicast destination addresses, connect to a checked IP while retaining hostname TLS verification, cap download size/time, and require an MP4 signature. FFmpeg/ffprobe receive a local file, a forced MOV/MP4 demuxer, and a file-only protocol whitelist. They cannot fetch nested network resources through a supplied manifest. No content or credentials are logged by the request handler. This is an authenticated LAN prototype, not an Internet-facing service.
+- LAN only; exact certificate pinning and bearer authentication cover APIs, uploads and downloads. The private pairing QR/link grants companion access. Keep it private. Each restart changes it; re-pair the phone.
+- Network sources must be public HTTPS direct MP4, up to 1 GiB and four hours. Every redirect/DNS destination is validated; connections pin the checked public IP while retaining hostname TLS verification. FFmpeg receives only local files and a file-only protocol whitelist.
+- Phone uploads are authenticated, length-bounded MP4 files up to 1 GiB, with SHA-256 and ffprobe validation. HLS packages are never sent directly to FFmpeg. DRM and separate subtitle tracks are unsupported; burned-in subtitles remain.
+- The phone media bridge binds only to 127.0.0.1. PC streams cannot use AirPlay to a separate receiver. Picture in Picture/background behavior needs physical-device testing.
+- Six-second segments use HLS discontinuities. Long-session boundaries, audio sync, HDR/color handling, sustained 4K performance, large transfers and battery savings need real-device checks. Saving enhanced copies is a foreground phone operation, not a resumable background transfer.
 
-## Development checks
-
-Validated on the development Mac: all 73 iOS simulator tests in the isolated release checkout pass, including certificate-pin rejection, HLS playback across a segment boundary, and forward/backward seeking; all four companion tests and both release-feed tests pass. These transport tests use software scaling. On 2026-12-01, the Windows companion started successfully with Python 3.14, FFmpeg 9.1 (Gyan full build) and an NVIDIA GeForce RTX 5070 Ti. Its one-second Anime4K/Vulkan + NVENC smoke check passed in 1.7 seconds. This includes process startup and is not a sustained throughput measurement. Sustained Windows playback, real catalog source download, physical-iPhone QR scanning/playback and battery savings remain to be tested. The app launch was visually checked; the settings walkthrough was interrupted when the Mac locked.
+Development checks:
 
 ```sh
 python3 -m venv /tmp/animecloud-companion-venv
 /tmp/animecloud-companion-venv/bin/pip install -r Companion/requirements.txt
 /tmp/animecloud-companion-venv/bin/python -m unittest discover -s Companion -v
-```
-
-The integration test generates a clip and checks authentication, TLS, HLS, out-of-order segment generation, media codecs, caching, and cleanup. Its software mode is explicitly **not Anime4K enhancement**.
-
-To run the optional iOS player integration test, start this **loopback-only fixture on the simulator's Mac**, then run `AnimeCloudTests/HomePCTests` in Xcode:
-
-```sh
 /tmp/animecloud-companion-venv/bin/python Companion/integration_fixture.py
 ```
 
-The test verifies certificate acceptance/rejection, the media bridge, AVPlayer playback across a segment boundary, and forward/backward seeking. Without the fixture, that test skips. A separate pairing parser test always runs. The fixture serves only a generated sample clip and must never be used as a real companion.
+The fixture serves only a generated clip on loopback and bypasses production disk reservations so small test clips work on development machines. Run HomePCTests on the simulator to verify certificate rejection, HLS playback/seeking, upload, offline MP4 download and separate-copy persistence. Fixture/software mode does not run Anime4K or NVIDIA.
 
-You can also run the companion with `--software-test` to check transport on a machine without NVIDIA. The phone reports that mode explicitly; it uses CPU scaling without Anime4K.
+Release validation: all 75 iOS simulator tests in the isolated release checkout, all five companion tests, and both release-feed tests pass. Simulator transport tests use software scaling. The full A+A HQ pipeline has not yet been measured on the RTX 5070 Ti; the prior single-shader preview passed there. Physical-phone large transfers, HLS conversion and sustained quality/performance remain device checks.

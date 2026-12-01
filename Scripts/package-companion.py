@@ -11,8 +11,13 @@ def package(destination):
     files = [root / 'Companion' / name for name in (
         'companion.py', 'requirements.txt', 'Start-Companion.cmd', 'Start-Companion.ps1',
         'README.md', 'test_companion.py', 'integration_fixture.py')]
-    files += [root / 'ThirdParty/anime4k-metal' / name for name in (
-        'LICENSE', 'Anime4KMetalCore/Resources/glsl/Upscale/Anime4K_Upscale_CNN_x2_M.glsl')]
+    import ast
+    module = ast.parse((root / 'Companion/companion.py').read_text())
+    shaders = next(node.value for node in module.body if isinstance(node, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == 'AA_HQ_SHADERS' for t in node.targets))
+    AA_HQ_SHADERS = ast.literal_eval(shaders)
+    files += [root / 'ThirdParty/anime4k-metal/LICENSE']
+    files += [root / 'ThirdParty/anime4k-metal/Anime4KMetalCore/Resources/glsl' / name for name in AA_HQ_SHADERS]
     destination.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(destination, 'w', zipfile.ZIP_DEFLATED) as archive:
         for file in files:

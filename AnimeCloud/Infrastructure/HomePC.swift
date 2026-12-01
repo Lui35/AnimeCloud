@@ -86,7 +86,7 @@ final class HomePCClient: @unchecked Sendable {
         self.pairing = pairing
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 120
-        config.timeoutIntervalForResource = 150
+        config.timeoutIntervalForResource = 7200
         config.urlCache = nil
         config.httpMaximumConnectionsPerHost = 2
         session = URLSession(configuration: config, delegate: HomePCTrust(pairing), delegateQueue: nil)
@@ -112,8 +112,43 @@ final class HomePCClient: @unchecked Sendable {
             let message = (try? JSONDecoder().decode(HomePCResponse.self, from: data))?.error
             throw HomePCError.message(message ?? "The PC could not complete this request (\(http.statusCode)).")
         }
-        guard data.count <= 32 * 1024 * 1024 else { throw HomePCError.message("The PC returned an oversized segment.") }
+        guard data.count <= 64 * 1024 * 1024 else { throw HomePCError.message("The PC returned an oversized segment.") }
         return (data, http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream")
+    }
+
+    private func transferRequest(_ path: String, method: String) throws -> URLRequest {
+        guard path.range(of: #"^/v1/sessions/[A-Za-z0-9_-]{20,64}/(source|enhanced\.mp4)$"#, options: .regularExpression) != nil,
+              let url = URL(string: "https://\(pairing.host):\(pairing.port)\(path)") else {
+            throw HomePCError.message("Invalid PC transfer.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    func upload(_ file: URL, id: String) async throws {
+        var request = try transferRequest("/v1/sessions/\(id)/source", method: "PUT")
+        request.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
+        request.setValue(String(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0), forHTTPHeaderField: "Content-Length")
+        let (data, response) = try await session.upload(for: request, fromFile: file)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw HomePCError.message((try? JSONDecoder().decode(HomePCResponse.self, from: data))?.error ?? "Could not upload the episode to your PC.")
+        }
+    }
+
+    func download(id: String) async throws -> URL {
+        let request = try transferRequest("/v1/sessions/\(id)/enhanced.mp4", method: "GET")
+        let (file, response) = try await session.download(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.mimeType == "video/mp4" else {
+            try? FileManager.default.removeItem(at: file)
+            throw HomePCError.message("The PC could not send the enhanced copy. Try again.")
+        }
+        let mp4 = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".mp4")
+        do { try FileManager.default.moveItem(at: file, to: mp4) }
+        catch { try? FileManager.default.removeItem(at: file); throw error }
+        return mp4
     }
 
     func json(_ path: String, method: String = "GET", body: [String: String]? = nil) async throws -> HomePCResponse {
@@ -127,6 +162,11 @@ struct HomePCResponse: Decodable {
     var name: String?
     var mode: String?
     var version: Int?
+    var apiVersion: Int?
+    var duration: Double?
+    var exportStatus: String?
+    var exportProgress: Double?
+    var exportError: String?
     var status: String?
     var error: String?
 }
@@ -137,6 +177,9 @@ final class HomePCSettings: ObservableObject {
     @Published private(set) var pairing: HomePCPairing?
     @Published var enabled: Bool = false {
         didSet { UserDefaults.standard.set(enabled, forKey: "playback.homePC.enabled") }
+    }
+    @Published var resolution: String = UserDefaults.standard.string(forKey: "playback.homePC.resolution") == "2160" ? "2160" : "1080" {
+        didSet { UserDefaults.standard.set(resolution, forKey: "playback.homePC.resolution") }
     }
     private static let keychain: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
@@ -273,16 +316,56 @@ final class HomePCPlayback {
     let id: String
     private var bridge: HomePCMediaBridge?
     private var stopped = false
+    let resolution: String
 
-    private init(client: HomePCClient, id: String) { self.client = client; self.id = id }
+    private init(client: HomePCClient, id: String, resolution: String) { self.client = client; self.id = id; self.resolution = resolution }
 
-    static func create(source: URL, pairing: HomePCPairing) async throws -> HomePCPlayback {
+    static func cached(episodeID: String, pairing: HomePCPairing, resolution: String) async throws -> HomePCPlayback? {
         let client = HomePCClient(pairing: pairing)
-        let response = try await client.json("/v1/sessions", method: "POST", body: ["source": source.absoluteString])
+        guard try await client.json("/v1/status").apiVersion == 2 else {
+            throw HomePCError.message("Update the Windows companion for A+A HQ and downloaded episodes.")
+        }
+        let response = try await client.json("/v1/sessions", method: "POST",
+            body: ["source": "cached", "episode": episodeID, "resolution": resolution])
+        if response.status == "missing" { return nil }
         guard let id = response.id, id.range(of: #"^[A-Za-z0-9_-]{20,64}$"#, options: .regularExpression) != nil else {
             throw HomePCError.message("The PC returned an invalid session.")
         }
-        return HomePCPlayback(client: client, id: id)
+        return HomePCPlayback(client: client, id: id, resolution: resolution)
+    }
+
+    static func create(source: URL, pairing: HomePCPairing, episodeID: String? = nil, resolution: String = "1080") async throws -> HomePCPlayback {
+        let client = HomePCClient(pairing: pairing)
+        let capability = try await client.json("/v1/status")
+        guard capability.apiVersion == 2 else {
+            throw HomePCError.message("Update the Windows companion for A+A HQ and downloaded episodes.")
+        }
+        var body = ["source": source.isFileURL ? "upload" : source.absoluteString, "resolution": resolution]
+        if let episodeID { body["episode"] = episodeID }
+        if source.isFileURL {
+            let hashing = Task.detached(priority: .utility) { () throws -> String in
+                let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size > 0, size <= 1024 * 1024 * 1024 else {
+                    throw HomePCError.message("PC uploads support MP4 files up to 1 GiB.")
+                }
+                let handle = try FileHandle(forReadingFrom: source)
+                defer { try? handle.close() }
+                var hash = SHA256()
+                while let data = try handle.read(upToCount: 256 * 1024), !data.isEmpty {
+                    try Task.checkCancellation()
+                    hash.update(data: data)
+                }
+                return hash.finalize().map { String(format: "%02x", $0) }.joined()
+            }
+            body["sha256"] = try await withTaskCancellationHandler { try await hashing.value } onCancel: { hashing.cancel() }
+        }
+        let response = try await client.json("/v1/sessions", method: "POST", body: body)
+        guard let id = response.id, id.range(of: #"^[A-Za-z0-9_-]{20,64}$"#, options: .regularExpression) != nil else {
+            throw HomePCError.message("The PC returned an invalid session.")
+        }
+        let playback = HomePCPlayback(client: client, id: id, resolution: resolution)
+        if response.status == "awaiting-upload" { try await client.upload(source, id: id) }
+        return playback
     }
 
     func prepare() async throws -> URL {
@@ -353,6 +436,11 @@ struct HomePCSetupView: View {
                     Section {
                         LabeledContent("Address", value: pairing.host)
                         Toggle("Use Home PC for streamed episodes", isOn: $settings.enabled)
+                        LabeledContent("PC preset", value: "Anime4K A+A HQ")
+                        Picker("PC output", selection: $settings.resolution) {
+                            Text("1080p").tag("1080")
+                            Text("4K · more processing and Wi-Fi bandwidth").tag("2160")
+                        }
                         Button("Test connection") { checkConnection(replace: false) }.disabled(isChecking)
                         Button("Forget PC", role: .destructive) {
                             do { try settings.forget(); message = nil } catch { show(error) }
@@ -360,7 +448,7 @@ struct HomePCSetupView: View {
                     } header: {
                         Text("Paired computer")
                     } footer: {
-                        Text("Changes apply to the next player you open. Downloaded episodes stay on this device. First playback downloads the source to the PC before streaming; HLS sources and separate subtitle tracks are not supported in this preview.")
+                        Text("Changes apply to the next PC session. In the player’s Playback source menu, choose Play enhanced on PC or Save enhanced copy. Original downloads stay intact. Saved enhanced copies work offline without the PC. The PC retains episodes for reuse (20 GiB limit).")
                     }
                 }
             }
@@ -428,14 +516,14 @@ struct HomePCSetupView: View {
                 else { return }
                 let response = try await HomePCClient(pairing: pairing).json("/v1/status")
                 try Task.checkCancellation()
-                guard response.version == 1, ["nvidia-anime4k", "software-test"].contains(response.mode ?? "") else {
+                guard response.version == 1, response.apiVersion == 2, ["nvidia-anime4k", "software-test"].contains(response.mode ?? "") else {
                     throw HomePCError.message("This companion version is incompatible. Update the Windows companion.")
                 }
                 if replace { try settings.pair(pairing); link = "" }
                 isError = false
                 message = response.mode == "software-test"
                     ? "Connected in software test mode. Anime4K and NVIDIA enhancement are disabled on the PC."
-                    : "Connected to \(response.name ?? "Home PC"). Ready for a playback test."
+                    : "Connected to \(response.name ?? "Home PC"). Anime4K A+A HQ is ready."
             } catch is CancellationError { }
             catch { show(error) }
         }
@@ -478,6 +566,94 @@ private struct HomePCQRScanner: UIViewControllerRepresentable {
         }
         func dataScanner(_ dataScanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
             finish(.failure(error))
+        }
+    }
+}
+
+
+struct HomePCSaveView: View {
+    @Environment(\.dismiss) private var dismiss
+    let existing: HomePCPlayback?
+    let makeSession: @MainActor () async throws -> HomePCPlayback
+    let store: @MainActor (URL, String) throws -> Void
+    @State private var message = "Preparing the episode on your PC…"
+    @State private var progress: Double = 0
+    @State private var finished = false
+    @State private var failed = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Image(systemName: finished ? "checkmark.circle" : "desktopcomputer")
+                    .font(.largeTitle).accessibilityHidden(true)
+                Text("Save enhanced copy").font(.title2.bold())
+                Text(message).multilineTextAlignment(.center)
+                if !finished && !failed { ProgressView(value: progress).accessibilityLabel("PC enhancement progress") }
+                Text("Keep AnimeCloud open for the transfer. Your original stays intact. The PC keeps its enhanced copy for reuse.")
+                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                if !finished && !failed {
+                    Text("Cancelling closes the phone transfer. A render already started on the PC can finish there.")
+                        .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+            }.padding(28)
+            .toolbar { ToolbarItem(placement: .confirmationAction) {
+                Button(finished || failed ? "Done" : "Cancel") { dismiss() }
+            } }
+        }
+        .interactiveDismissDisabled(!finished && !failed)
+        .task {
+            var created: HomePCPlayback?
+            var downloaded: URL?
+            defer {
+                created?.stop()
+                if let downloaded { try? FileManager.default.removeItem(at: downloaded) }
+            }
+            do {
+                let playback: HomePCPlayback
+                if let existing { playback = existing }
+                else {
+                    playback = try await makeSession()
+                    created = playback
+                    _ = try await playback.prepare()
+                }
+                _ = try await playback.client.json("/v1/sessions/\(playback.id)/export", method: "POST")
+                for _ in 0..<14400 {
+                    try Task.checkCancellation()
+                    let status = try await playback.client.json("/v1/sessions/\(playback.id)")
+                    if status.exportStatus == "failed" {
+                        throw HomePCError.message(status.exportError ?? "The PC could not finish this copy.")
+                    }
+                    progress = (status.exportProgress ?? 0) * 0.9
+                    message = "PC: A+A HQ \(playback.resolution == "2160" ? "4K" : "1080p") · \(Int((status.exportProgress ?? 0) * 100))%"
+                    if status.exportStatus == "ready" {
+                        message = "Transferring and verifying the enhanced copy…"
+                        let file = try await playback.client.download(id: playback.id)
+                        downloaded = file
+                        try Task.checkCancellation()
+                        let asset = AVURLAsset(url: file)
+                        guard try await asset.load(.isPlayable) else {
+                            throw HomePCError.message("The enhanced file could not be played. Your original is safe.")
+                        }
+                        let duration = try await asset.load(.duration).seconds
+                        guard let expected = status.duration, duration.isFinite,
+                              abs(duration - expected) <= max(2, expected / 6 * 0.06) else {
+                            throw HomePCError.message("The enhanced file is incomplete. Your original is safe.")
+                        }
+                        try Task.checkCancellation()
+                        try store(file, playback.resolution)
+                        progress = 1
+                        message = "Saved. Choose Play saved enhanced copy in Playback source, or open it from Downloads. The PC can be off."
+                        finished = true
+                        return
+                    }
+                    try await Task.sleep(for: .seconds(2))
+                }
+                throw HomePCError.message("The PC took too long. Its saved work can be reused when you try again.")
+            } catch is CancellationError { }
+            catch {
+                failed = true
+                message = (error as? HomePCError)?.errorDescription ?? "Could not save the enhanced copy. Check PC storage, phone storage and Wi-Fi, then try again. Your original is intact."
+            }
         }
     }
 }
