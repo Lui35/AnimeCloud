@@ -53,7 +53,9 @@ def generate_source(ipa, tag, repository, date):
             "downloadURL": release["downloadURL"],
             "size": release["size"],
             "appPermissions": {"entitlements": [], "privacy": [
-                {"name": "NSPhotoLibraryUsageDescription", "usageDescription": info["NSPhotoLibraryUsageDescription"]}
+                {"name": name, "usageDescription": info[name]}
+                for name in ("NSPhotoLibraryUsageDescription", "NSLocalNetworkUsageDescription", "NSCameraUsageDescription")
+                if name in info
             ]},
         }],
         "news": [],

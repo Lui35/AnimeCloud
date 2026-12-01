@@ -8,6 +8,7 @@ struct ProfileView: View {
     @State private var showingRecovery = false
     @State private var showingAniList = false
     @State private var showingGemini = false
+    @State private var showingHomePC = false
 
     var body: some View {
         NavigationStack {
@@ -27,6 +28,7 @@ struct ProfileView: View {
         .sheet(isPresented: $showingRecovery) { PasswordRecoveryView() }
         .sheet(isPresented: $showingAniList) { AniListSetupView(sync: model.aniList) }
         .sheet(isPresented: $showingGemini) { GeminiSetupView(settings: model.gemini) }
+        .sheet(isPresented: $showingHomePC) { HomePCSetupView() }
     }
 
     private var identity: some View {
@@ -106,6 +108,8 @@ struct ProfileView: View {
             setting("Recover password", icon: "key") { showingRecovery = true }
             Divider().overlay(Color.white.opacity(0.08))
             setting("Gemini watch planner", icon: "sparkle.magnifyingglass") { showingGemini = true }
+            Divider().overlay(Color.white.opacity(0.08))
+            setting("Home PC enhancement", icon: "desktopcomputer") { showingHomePC = true }
             if model.session != nil {
                 Divider().overlay(Color.white.opacity(0.08))
                 setting("Sign out", icon: "rectangle.portrait.and.arrow.right", role: .destructive) { model.logout() }

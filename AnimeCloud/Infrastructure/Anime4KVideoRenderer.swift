@@ -675,9 +675,10 @@ final class PlaybackPictureInPicture: NSObject, ObservableObject, AVPictureInPic
 struct PlaybackOutputControls: View {
     @ObservedObject var pictureInPicture: PlaybackPictureInPicture
     let isEnhanced: Bool
+    var allowsAirPlay = true
 
     var body: some View {
-        AirPlayPicker().frame(width: 44, height: 44)
+        if allowsAirPlay { AirPlayPicker().frame(width: 44, height: 44) }
         if !isEnhanced && pictureInPicture.isAvailable {
             Button(action: pictureInPicture.start) {
                 Image(systemName: "pip.enter")

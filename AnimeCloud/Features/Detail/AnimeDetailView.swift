@@ -612,12 +612,16 @@ struct PlayerSheet: View {
     @ObservedObject var progressStore: PlaybackProgressStore
     @State private var episode: Episode
     @State private var player: AVPlayer?
+    @State private var homePCSession: HomePCPlayback?
+    @State private var usesHomePC = false
+    @State private var bypassHomePC = false
     @State private var error: String?
     @State private var assetDuration: Double = 0
     @State private var timeObserver: Any?
     @State private var itemFailureObserver: NSObjectProtocol?
     @State private var endObserver: NSObjectProtocol?
     @State private var playbackStatusObserver: NSKeyValueObservation?
+    @State private var pcItemStatusObserver: NSKeyValueObservation?
     @StateObject private var displaySleep = PlaybackDisplaySleepController()
     @State private var retryToken = UUID()
     @State private var showingUpNext = false
@@ -691,14 +695,24 @@ struct PlayerSheet: View {
                         Button("Try Again", systemImage: "arrow.clockwise") { retryToken = UUID() }
                             .buttonStyle(.borderedProminent)
                             .tint(CloudTheme.violet)
+                        if usesHomePC {
+                            Button("Continue original video", action: continueOriginalPlayback)
+                                .buttonStyle(.bordered)
+                        }
                     }
                     .padding(24)
                 }
                 else {
                     VStack(spacing: 14) {
                         ProgressView()
-                        Text(progressStore.progress(for: episode.id) == nil ? "Preparing playback…" : "Preparing your resume point…")
+                        Text(usesHomePC ? "Preparing episode on your PC…" : (progressStore.progress(for: episode.id) == nil ? "Preparing playback…" : "Preparing your resume point…"))
                             .font(.subheadline).foregroundStyle(.white.opacity(0.7))
+                        if usesHomePC {
+                            Text("The preview downloads the source to your PC first.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("Continue original video", action: continueOriginalPlayback)
+                                .buttonStyle(.bordered)
+                        }
                     }
                 }
             }
@@ -707,6 +721,11 @@ struct PlayerSheet: View {
                     Label("Playing offline", systemImage: "arrow.down.circle.fill")
                         .font(.caption.weight(.semibold))
                         .padding(8)
+                        .background(.regularMaterial, in: Capsule())
+                        .allowsHitTesting(false)
+                } else if usesHomePC, player != nil {
+                    Label("Home PC stream · Preview", systemImage: "desktopcomputer")
+                        .font(.caption.weight(.semibold)).padding(8)
                         .background(.regularMaterial, in: Capsule())
                         .allowsHitTesting(false)
                 }
@@ -723,10 +742,15 @@ struct PlayerSheet: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if player != nil, !isFullscreen {
-                        Button("Run Device Benchmark", systemImage: "gauge.with.dots.needle.67percent", action: runAnime4KBenchmark)
-                            .labelStyle(.iconOnly)
-                        Anime4KModeMenu(mode: anime4KMode, selectMode: selectAnime4KMode)
-                        PlaybackOutputControls(pictureInPicture: pictureInPicture, isEnhanced: anime4KMode.preset != nil)
+                        if usesHomePC {
+                            Button("Use original video", systemImage: "desktopcomputer", action: continueOriginalPlayback)
+                                .labelStyle(.iconOnly)
+                        } else {
+                            Button("Run Device Benchmark", systemImage: "gauge.with.dots.needle.67percent", action: runAnime4KBenchmark)
+                                .labelStyle(.iconOnly)
+                            Anime4KModeMenu(mode: anime4KMode, selectMode: selectAnime4KMode)
+                        }
+                        PlaybackOutputControls(pictureInPicture: pictureInPicture, isEnhanced: anime4KMode.preset != nil, allowsAirPlay: !usesHomePC)
                         Button("Enter full screen", systemImage: "arrow.up.left.and.arrow.down.right") { isFullscreen = true }
                             .labelStyle(.iconOnly)
                     }
@@ -768,6 +792,8 @@ struct PlayerSheet: View {
                 modeRawValue: $anime4KModeRawValue,
                 benchmark: anime4KBenchmark,
                 pictureInPicture: pictureInPicture,
+                isHomePC: usesHomePC,
+                continueOriginal: continueOriginalPlayback,
                 isPresented: $isFullscreen,
                 animeName: anime.name,
                 episodes: episodes,
@@ -784,7 +810,15 @@ struct PlayerSheet: View {
     }
 
     private var anime4KMode: Anime4KPlaybackMode {
-        Anime4KPlaybackMode(rawValue: anime4KModeRawValue) ?? .off
+        usesHomePC ? .off : (Anime4KPlaybackMode(rawValue: anime4KModeRawValue) ?? .off)
+    }
+
+    private func continueOriginalPlayback() {
+        bypassHomePC = true
+        anime4KModeRawValue = Anime4KPlaybackMode.off.rawValue
+        isFullscreen = false
+        tearDownPlayer(deactivateAudio: false)
+        retryToken = UUID()
     }
 
     private func selectAnime4KMode(_ mode: Anime4KPlaybackMode) {
@@ -811,16 +845,26 @@ struct PlayerSheet: View {
         error = nil
         assetDuration = 0
         showingUpNext = false
+        usesHomePC = false
         configureAudioSession()
 
         do {
-            let url: URL
+            var url: URL
             if let local = model.downloads.localURL(for: episode.id) {
                 url = local
             } else if downloadedPlayback {
                 throw DownloadError.missing
             } else {
                 url = try await model.api.playback(epID: episode.id, quality: "1").url
+                guard requestIsCurrent(requestID) else { return }
+                let settings = HomePCSettings.shared
+                if !bypassHomePC, settings.enabled, let pairing = settings.pairing {
+                    usesHomePC = true
+                    let session = try await HomePCPlayback.create(source: url, pairing: pairing)
+                    guard requestIsCurrent(requestID) else { session.stop(); return }
+                    homePCSession = session
+                    url = try await session.prepare()
+                }
             }
             guard requestIsCurrent(requestID) else { return }
             let asset = AVURLAsset(url: url)
@@ -832,6 +876,10 @@ struct PlayerSheet: View {
 
             let item = AVPlayerItem(asset: asset)
             let newPlayer = AVPlayer(playerItem: item)
+            if usesHomePC {
+                item.preferredForwardBufferDuration = 24
+                newPlayer.allowsExternalPlayback = false
+            }
             newPlayer.automaticallyWaitsToMinimizeStalling = true
             player = newPlayer
             playbackStatusObserver = newPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { observedPlayer, _ in
@@ -857,6 +905,8 @@ struct PlayerSheet: View {
             return
         } catch {
             guard requestIsCurrent(requestID) else { return }
+            homePCSession?.stop()
+            homePCSession = nil
             self.error = playbackMessage(for: error)
         }
     }
@@ -955,6 +1005,16 @@ struct PlayerSheet: View {
     }
 
     private func installFailureObserver(for item: AVPlayerItem) {
+        if usesHomePC {
+            pcItemStatusObserver = item.observe(\.status, options: [.new]) { observed, _ in
+                guard observed.status == .failed else { return }
+                Task { @MainActor in
+                    guard isPlayerVisible, player?.currentItem === observed else { return }
+                    self.error = "The Home PC stream stopped. Check the companion or continue with the original video."
+                    tearDownPlayer(deactivateAudio: false)
+                }
+            }
+        }
         itemFailureObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime,
             object: item,
@@ -1002,7 +1062,10 @@ struct PlayerSheet: View {
     }
 
     private func tearDownPlayer(deactivateAudio: Bool = true) {
+        homePCSession?.stop()
+        homePCSession = nil
         playbackStatusObserver = nil
+        pcItemStatusObserver = nil
         displaySleep.update(isPlaybackActive: false, isAppActive: false)
         if let player {
             let duration = player.currentItem?.duration.seconds ?? 0
@@ -1065,6 +1128,8 @@ private struct FullscreenPlaybackView: View {
     @Binding var modeRawValue: String
     @ObservedObject var benchmark: Anime4KBenchmarkController
     let pictureInPicture: PlaybackPictureInPicture
+    let isHomePC: Bool
+    let continueOriginal: () -> Void
     @Binding var isPresented: Bool
     let animeName: String
     let episodes: [Episode]
@@ -1146,6 +1211,10 @@ private struct FullscreenPlaybackView: View {
                             Text(error).multilineTextAlignment(.center)
                             Button("Try Again", action: retry)
                                 .buttonStyle(.borderedProminent)
+                            if isHomePC {
+                                Button("Continue original video", action: continueOriginal)
+                                    .buttonStyle(.bordered)
+                            }
                         } else {
                             ProgressView("Loading episode…")
                         }
@@ -1172,13 +1241,15 @@ private struct FullscreenPlaybackView: View {
         .overlay(alignment: .top) {
             if let player, controlsAreVisible, !benchmark.isRunning, benchmark.report == nil {
                 HStack {
-                    Button { benchmark.start(player: player) } label: {
-                        Image(systemName: "gauge.with.dots.needle.67percent")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                    if !isHomePC {
+                        Button { benchmark.start(player: player) } label: {
+                            Image(systemName: "gauge.with.dots.needle.67percent")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Run Device Benchmark")
+                        .background(.regularMaterial, in: Circle())
                     }
-                    .accessibilityLabel("Run Device Benchmark")
-                    .background(.regularMaterial, in: Circle())
 
                     VStack(spacing: 3) {
                         Text(animeName).font(.subheadline.weight(.semibold)).lineLimit(1)
@@ -1189,8 +1260,14 @@ private struct FullscreenPlaybackView: View {
                     .shadow(color: .black, radius: 4)
 
                     HStack(spacing: 6) {
-                        PlaybackOutputControls(pictureInPicture: pictureInPicture, isEnhanced: mode.preset != nil)
-                        Anime4KModeMenu(mode: mode, selectMode: selectMode)
+                        PlaybackOutputControls(pictureInPicture: pictureInPicture, isEnhanced: mode.preset != nil, allowsAirPlay: !isHomePC)
+                        if isHomePC {
+                            Button(action: continueOriginal) {
+                                Image(systemName: "desktopcomputer").frame(width: 44, height: 44)
+                            }.accessibilityLabel("Home PC stream. Use original video")
+                        } else {
+                            Anime4KModeMenu(mode: mode, selectMode: selectMode)
+                        }
                         Button { isPresented = false } label: {
                             Image(systemName: "arrow.down.right.and.arrow.up.left")
                                 .frame(width: 44, height: 44)
@@ -1241,7 +1318,7 @@ private struct FullscreenPlaybackView: View {
     }
 
     private var mode: Anime4KPlaybackMode {
-        Anime4KPlaybackMode(rawValue: modeRawValue) ?? .off
+        isHomePC ? .off : (Anime4KPlaybackMode(rawValue: modeRawValue) ?? .off)
     }
 
     private func selectMode(_ mode: Anime4KPlaybackMode) {

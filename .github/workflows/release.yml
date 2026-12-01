@@ -93,6 +93,9 @@ jobs:
           python3 Scripts/test-generate-source.py
           python3 Scripts/generate-source.py "${IPA_PATH}" "${TAG}" Build/Unsigned/source.json --repository "${GITHUB_REPOSITORY}"
 
+      - name: Package Windows companion
+        run: python3 Scripts/package-companion.py Build/Unsigned/AnimeCloud-HomePC.zip
+
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,12 +104,16 @@ jobs:
           RELEASE_NOTES: |
             Download the unsigned IPA below for use with LiveContainer or another compatible sideloading tool. The archive is intentionally unsigned and must be signed by the installation tool for the target device.
 
+            Home PC enhancement preview: extract AnimeCloud-HomePC.zip on a Windows NVIDIA PC and run Companion/Start-Companion.cmd. Install Python and a full FFmpeg build first (see the included README). On iPhone, open You → Home PC enhancement → Scan PC QR code, scan the private PC pairing page, then tap Pair PC. Keep the PC awake on the same home network while watching.
+
+            The preview supports direct HTTPS MP4 sources and downloads the original to the PC before streaming. HLS sources and separate subtitle tracks use original playback. Sustained playback and phone battery savings still need device testing.
+
             Use the accompanying `.sha256` file to verify the download with `shasum -a 256 -c <filename>.sha256`.
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${IPA_PATH}" "${IPA_PATH}.sha256" Build/Unsigned/source.json --clobber
+            gh release upload "${TAG}" "${IPA_PATH}" "${IPA_PATH}.sha256" Build/Unsigned/source.json Build/Unsigned/AnimeCloud-HomePC.zip Build/Unsigned/AnimeCloud-HomePC.zip.sha256 --clobber
           else
-            gh release create "${TAG}" "${IPA_PATH}" "${IPA_PATH}.sha256" Build/Unsigned/source.json \
+            gh release create "${TAG}" "${IPA_PATH}" "${IPA_PATH}.sha256" Build/Unsigned/source.json Build/Unsigned/AnimeCloud-HomePC.zip Build/Unsigned/AnimeCloud-HomePC.zip.sha256 \
               --verify-tag \
               --generate-notes \
               --notes "${RELEASE_NOTES}" \
@@ -123,3 +130,5 @@ jobs:
           grep -Fxq "${IPA_NAME}" <<< "${asset_names}"
           grep -Fxq "${IPA_NAME}.sha256" <<< "${asset_names}"
           grep -Fxq "source.json" <<< "${asset_names}"
+          grep -Fxq "AnimeCloud-HomePC.zip" <<< "${asset_names}"
+          grep -Fxq "AnimeCloud-HomePC.zip.sha256" <<< "${asset_names}"

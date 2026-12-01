@@ -169,6 +169,10 @@ AnimeCloud/
 └── Persistence/      Library and playback state
 ```
 
+## Home PC enhancement preview
+
+An experimental Windows/NVIDIA companion can enhance streamed episodes on your PC and send the result to the iPhone over your home network. Open **You → Home PC enhancement → Scan PC QR code**, scan the private QR page shown by the Windows companion, then tap **Pair PC**. Pasting the pairing link is also supported. The PC must remain on with the companion running. See [Windows setup and preview limits](Companion/README.md); direct HTTPS MP4 sources are supported, and the PC downloads the source before playback. The startup GPU check passes on an RTX 5070 Ti; sustained playback and phone battery savings still require device testing.
+
 ## Backend notice
 
 AnimeCloud communicates with the original Anime Cloud servers through a legacy command-based API. Those endpoints are outside this repository’s control and may change or become unavailable without notice. Test account and write operations with non-critical data.

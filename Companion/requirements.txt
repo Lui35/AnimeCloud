@@ -1,0 +1,2 @@
+cryptography>=44,<47
+qrcode>=8.2,<9

@@ -54,8 +54,14 @@
     </array>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>Choose a profile picture for your Anime Cloud account.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Connect to your paired home PC to stream enhanced episodes over your local network.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Scan the private pairing QR code displayed by your home PC.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
         <key>NSAllowsArbitraryLoadsForMedia</key>
         <true/>
     </dict>

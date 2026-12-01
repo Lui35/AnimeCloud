@@ -19,7 +19,9 @@ class SourceTests(unittest.TestCase):
             ipa = Path(directory) / "AnimeCloud-v1.2.3-unsigned.ipa"
             info = {"CFBundleIdentifier": "com.animecloud.reborn", "CFBundleShortVersionString": "1.2.3",
                     "CFBundleVersion": "42", "MinimumOSVersion": "17.0",
-                    "NSPhotoLibraryUsageDescription": "Choose an avatar."}
+                    "NSPhotoLibraryUsageDescription": "Choose an avatar.",
+                    "NSLocalNetworkUsageDescription": "Connect to your home PC.",
+                    "NSCameraUsageDescription": "Scan your PC code."}
             with zipfile.ZipFile(ipa, "w") as archive:
                 archive.writestr("Payload/AnimeCloud.app/Info.plist", plistlib.dumps(info))
             feed = source.generate_source(ipa, "v1.2.3", "Lui35/AnimeCloud", "2026-11-21")
@@ -32,6 +34,9 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(version["downloadURL"], "https://github.com/Lui35/AnimeCloud/releases/download/v1.2.3/AnimeCloud-v1.2.3-unsigned.ipa")
             self.assertEqual(app["downloadURL"], version["downloadURL"])
             self.assertEqual(feed["sourceURL"], "https://github.com/Lui35/AnimeCloud/releases/latest/download/source.json")
+            privacy = {item["name"]: item["usageDescription"] for item in app["appPermissions"]["privacy"]}
+            self.assertEqual(privacy["NSCameraUsageDescription"], info["NSCameraUsageDescription"])
+            self.assertEqual(privacy["NSLocalNetworkUsageDescription"], info["NSLocalNetworkUsageDescription"])
             with self.assertRaisesRegex(ValueError, "tag"):
                 source.generate_source(ipa, "v9.0.0", "Lui35/AnimeCloud", "2026-11-21")
             info["CFBundleIdentifier"] = "wrong.app"
