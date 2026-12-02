@@ -206,13 +206,14 @@ def export_command(ffmpeg, source, output, duration, width, height, software, pr
 
 
 class Session:
-    def __init__(self, app, source_url, episode=None, resolution=1080, digest=None):
+    def __init__(self, app, source_url, episode=None, resolution=1080, digest=None, playback=None):
         self.app = app
         self.resolution = resolution
         self.digest = digest
         identity = (episode or source_url) + ':' + str(resolution) + ':aahq-v1:' + str(app.software)
-        self.id = hashlib.sha256(identity.encode()).hexdigest()
-        self.directory = app.library / self.id
+        cache_id = hashlib.sha256(identity.encode()).hexdigest()
+        self.id = hashlib.sha256((identity + ":" + playback).encode()).hexdigest() if playback else cache_id
+        self.directory = app.library / cache_id
         self.directory.mkdir(parents=True, exist_ok=True)
         self.source = self.directory / 'source.mp4'
         # Preserve original uploads, but do not reuse the old independently encoded audio chunks.
@@ -295,7 +296,9 @@ class Session:
                 command = segment_command(self.app.ffmpeg, self.source, video, index, length,
                                           self.width, self.height, self.app.software, index * self.segment_seconds)
                 try:
-                    process = subprocess.Popen(command, cwd=self.app.cache, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    diagnostics = self.app.cache / "render-error.log"
+                    with diagnostics.open("wb") as errors:
+                        process = subprocess.Popen(command, cwd=self.app.cache, stdout=subprocess.DEVNULL, stderr=errors)
                     self.process = process
                     if exporting:
                         self.export_process = process
@@ -327,6 +330,7 @@ class Session:
                     temporary.replace(target)
                 except (subprocess.SubprocessError, OSError):
                     temporary.unlink(missing_ok=True)
+                    print(f'Stream section {index} failed. FFmpeg diagnostics: {self.app.cache / "render-error.log"}', flush=True)
                     raise ValueError('Enhancement failed. Check NVIDIA drivers, NVENC, Vulkan and FFmpeg libplacebo support.') from None
                 finally:
                     video.unlink(missing_ok=True)
@@ -643,7 +647,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         app = self.server.app
         if self.path == '/v1/status':
-            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True})
+            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True})
             return
         match = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)(?:/(index\.m3u8|\d+\.ts|enhanced\.mp4))?', self.path)
         with app.lock:
@@ -721,6 +725,9 @@ class Handler(BaseHTTPRequestHandler):
             resolution = int(body.get('resolution', '1080'))
             episode = body.get('episode')
             digest = body.get('sha256')
+            playback = body.get('playback')
+            if playback is not None and (not isinstance(playback, str) or not re.fullmatch('[0-9a-f]{32}', playback)):
+                raise ValueError('Invalid playback identity.')
             if resolution not in (1080, 2160) or (episode is not None and (not isinstance(episode, str) or not 1 <= len(episode) <= 512)):
                 raise ValueError('Invalid episode or resolution.')
             if source == 'upload':
@@ -731,8 +738,9 @@ class Handler(BaseHTTPRequestHandler):
             elif not episode:
                 raise ValueError('A cached episode needs its ID.')
             identity = (episode or source) + ':' + str(resolution) + ':aahq-v1:' + str(self.server.app.software)
-            session_id = hashlib.sha256(identity.encode()).hexdigest()
-            if source == 'cached' and not (self.server.app.library / session_id / 'source.mp4').exists():
+            cache_id = hashlib.sha256(identity.encode()).hexdigest()
+            session_id = hashlib.sha256((identity + ':' + playback).encode()).hexdigest() if playback else cache_id
+            if source == 'cached' and not (self.server.app.library / cache_id / 'source.mp4').exists():
                 self.reply(200, {'status': 'missing'})
                 return
             with self.server.app.lock:
@@ -745,7 +753,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if previous:
                     previous.stop()
-                session = Session(self.server.app, source, episode, resolution, digest)
+                session = Session(self.server.app, source, episode, resolution, digest, playback)
                 self.server.app.session = session
             self.reply(201, {'id': session.id, 'status': session.status})
         except (ValueError, KeyError, TypeError, OSError):

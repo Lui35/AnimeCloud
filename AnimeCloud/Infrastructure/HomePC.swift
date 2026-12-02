@@ -154,6 +154,7 @@ struct HomePCResponse: Decodable {
     var version: Int?
     var apiVersion: Int?
     var cancellableExports: Bool?
+    var isolatedPlayback: Bool?
     var duration: Double?
     var exportStatus: String?
     var exportProgress: Double?
@@ -224,6 +225,9 @@ final class HomePCMediaBridge: @unchecked Sendable {
     private let sessionID: String
     private let secret = UUID().uuidString
     private let queue = DispatchQueue(label: "com.animecloud.homePC.media")
+    private let errorLock = NSLock()
+    private var upstreamError: String?
+    var failureMessage: String? { errorLock.withLock { upstreamError } }
     private var listener: NWListener?
 
     init(client: HomePCClient, sessionID: String) {
@@ -291,6 +295,9 @@ final class HomePCMediaBridge: @unchecked Sendable {
                     if !headOnly { data.append(body) }
                     connection.send(content: data, completion: .contentProcessed { _ in connection.cancel() })
                 } catch {
+                    if (error as NSError).code != NSURLErrorCancelled {
+                        self.errorLock.withLock { self.upstreamError = "PC stream \(filename): \(error.localizedDescription)" }
+                    }
                     let response = Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
                     connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
                 }
@@ -307,17 +314,20 @@ final class HomePCPlayback {
     let id: String
     private var bridge: HomePCMediaBridge?
     private var stopped = false
+    var failureMessage: String? { bridge?.failureMessage }
     let resolution: String
 
     private init(client: HomePCClient, id: String, resolution: String) { self.client = client; self.id = id; self.resolution = resolution }
 
     static func cached(episodeID: String, pairing: HomePCPairing, resolution: String) async throws -> HomePCPlayback? {
         let client = HomePCClient(pairing: pairing)
-        guard try await client.json("/v1/status").apiVersion == 2 else {
-            throw HomePCError.message("Update the Windows companion for A+A HQ and downloaded episodes.")
+        let capability = try await client.json("/v1/status")
+        guard capability.apiVersion == 2, capability.isolatedPlayback == true else {
+            throw HomePCError.message("Update the Windows companion for reliable PC playback and seeking.")
         }
         let response = try await client.json("/v1/sessions", method: "POST",
-            body: ["source": "cached", "episode": episodeID, "resolution": resolution])
+            body: ["source": "cached", "episode": episodeID, "resolution": resolution,
+                   "playback": UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()])
         if response.status == "missing" { return nil }
         guard let id = response.id, id.range(of: #"^[A-Za-z0-9_-]{20,64}$"#, options: .regularExpression) != nil else {
             throw HomePCError.message("The PC returned an invalid session.")
@@ -332,10 +342,11 @@ final class HomePCPlayback {
         }
         let client = HomePCClient(pairing: pairing)
         let capability = try await client.json("/v1/status")
-        guard capability.apiVersion == 2 else {
+        guard capability.apiVersion == 2, capability.isolatedPlayback == true else {
             throw HomePCError.message("Update the Windows companion for A+A HQ playback.")
         }
-        var body = ["source": source.absoluteString, "resolution": resolution]
+        var body = ["source": source.absoluteString, "resolution": resolution,
+                    "playback": UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()]
         if let episodeID { body["episode"] = episodeID }
         let response = try await client.json("/v1/sessions", method: "POST", body: body)
         guard let id = response.id, id.range(of: #"^[A-Za-z0-9_-]{20,64}$"#, options: .regularExpression) != nil else {

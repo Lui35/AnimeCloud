@@ -48,6 +48,12 @@ final class HomePCTests: XCTestCase {
             _ = try await HomePCClient(pairing: HomePCPairing(link: wrongLink)).json("/v1/status")
             XCTFail("A different certificate must never be trusted.")
         } catch { /* Expected certificate pin rejection. */ }
+        let expiredBridge = HomePCMediaBridge(client: client, sessionID: String(repeating: "0", count: 64))
+        let expiredURL = try await expiredBridge.start()
+        let (_, expiredResponse) = try await URLSession.shared.data(from: expiredURL)
+        XCTAssertEqual((expiredResponse as? HTTPURLResponse)?.statusCode, 502)
+        XCTAssertTrue(expiredBridge.failureMessage?.contains("Session expired") == true)
+        expiredBridge.stop()
         let playback = try await HomePCPlayback.create(source: URL(string: "https://example.invalid/sample.mp4")!, pairing: pairing)
         defer { playback.stop() }
         let url = try await playback.prepare()
@@ -59,11 +65,7 @@ final class HomePCTests: XCTestCase {
         XCTAssertEqual(duration, 18, accuracy: 0.1)
         let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
         defer { player.pause(); player.replaceCurrentItem(with: nil) }
-        for _ in 0..<300 {
-            if player.currentItem?.status != .unknown { break }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        XCTAssertEqual(player.currentItem?.status, .readyToPlay, "\(String(describing: player.currentItem?.error))")
+        // Match the app: resume before waiting for AVPlayerItem readiness.
         let forwardSeek = await player.seek(to: CMTime(seconds: 10, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         XCTAssertTrue(forwardSeek)
         player.play()
@@ -118,6 +120,42 @@ final class HomePCTests: XCTestCase {
     }
 
     @MainActor
+    func testLongStreamResumeAndRepeatedSeekingIfFixtureRunning() async throws {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:47990/pairing")!)
+        request.timeoutInterval = 1
+        let data: Data
+        do { data = try await URLSession.shared.data(for: request).0 }
+        catch { throw XCTSkip("Long-stream fixture is not running.") }
+        struct Fixture: Decodable { let link: String; let duration: Double? }
+        let fixture = try JSONDecoder().decode(Fixture.self, from: data)
+        guard (fixture.duration ?? 0) > 700 else { throw XCTSkip("Long-stream fixture required.") }
+        let pairing = try HomePCPairing(link: fixture.link)
+        let playback = try await HomePCPlayback.create(source: URL(string: "https://example.invalid/sample.mp4")!,
+            pairing: pairing, resolution: "2160")
+        defer { playback.stop() }
+        let asset = AVURLAsset(url: try await playback.prepare())
+        let playable = try await asset.load(.isPlayable)
+        XCTAssertTrue(playable)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 6
+        let player = AVPlayer(playerItem: item)
+        defer { player.pause(); player.replaceCurrentItem(with: nil) }
+        for position in [632.0, 310.0, 632.0] {
+            let sought = await player.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                toleranceBefore: .zero, toleranceAfter: .zero)
+            XCTAssertTrue(sought, "Seek to \(position): \(String(describing: item.error))")
+            player.play()
+            for _ in 0..<600 {
+                if item.status == .failed || player.currentTime().seconds > position + 8 { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            XCTAssertNotEqual(item.status, .failed, "\(String(describing: item.error))")
+            XCTAssertGreaterThan(player.currentTime().seconds, position + 8)
+            player.pause()
+        }
+    }
+
+    @MainActor
     func testPhoneFilesAreRejectedBeforePCConnection() async throws {
         let pairing = try HomePCPairing(link: link(host: "127.0.0.1"))
         for source in [URL(fileURLWithPath: "/nonexistent-phone-episode.mp4"),
@@ -161,7 +199,12 @@ final class HomePCTests: XCTestCase {
                 let duration = try await asset.load(.duration).seconds
                 XCTAssertEqual(duration, 18, accuracy: 0.25)
                 let cached = try await HomePCPlayback.cached(episodeID: "linked-offline-test", pairing: pairing, resolution: "1080")
-                XCTAssertEqual(cached?.id, playback.id)
+                XCTAssertNotEqual(cached?.id, playback.id)
+                playback.stop()
+                let reused = try XCTUnwrap(cached)
+                _ = try await reused.prepare()
+                let active = try await reused.client.json("/v1/sessions/\(reused.id)")
+                XCTAssertEqual(active.status, "ready")
                 cached?.stop()
                 return
             }

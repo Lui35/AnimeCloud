@@ -112,6 +112,8 @@ jobs:
 
             Startup and seeking now request less forward buffering, preserve compatible AAC without re-encoding, and serve cached sections without waiting behind GPU work. Uncached sources still download before playback, and new sections still need A+A HQ rendering. Update both app and companion.
 
+            Reopened episodes now use separate playback identities while retaining saved PC sources and sections. A delayed close from an old player cannot stop its replacement. The phone now includes the underlying PC/player error if streaming fails, and the companion retains FFmpeg stream diagnostics. Update both phone and companion, restart the companion, and scan its fresh QR code.
+
             Use the accompanying `.sha256` file to verify the download with `shasum -a 256 -c <filename>.sha256`.
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then

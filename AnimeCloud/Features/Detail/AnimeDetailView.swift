@@ -1073,7 +1073,8 @@ struct PlayerSheet: View {
                 guard observed.status == .failed else { return }
                 Task { @MainActor in
                     guard isPlayerVisible, player?.currentItem === observed else { return }
-                    self.error = "The Home PC stream stopped. Check the companion or continue with the original video."
+                    let detail = homePCSession?.failureMessage ?? observed.error?.localizedDescription ?? "The player could not read the enhanced stream."
+                    self.error = "The Home PC stream stopped. \(detail) Continue with the original video or try again."
                     tearDownPlayer(deactivateAudio: false)
                 }
             }
@@ -1086,7 +1087,7 @@ struct PlayerSheet: View {
             let underlying = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             Task { @MainActor in
                 guard isPlayerVisible, player?.currentItem === item else { return }
-                self.error = playbackMessage(for: underlying ?? item.error ?? PlaybackPresentationError.notPlayable)
+                self.error = (usesHomePC ? homePCSession?.failureMessage : nil) ?? playbackMessage(for: underlying ?? item.error ?? PlaybackPresentationError.notPlayable)
                 tearDownPlayer(deactivateAudio: false)
             }
         }

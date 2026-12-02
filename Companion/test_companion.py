@@ -155,7 +155,7 @@ class CompanionTests(unittest.TestCase):
                 self.assertEqual(request('/v1/status')[0], 200)
                 self.assertEqual(request('/v1/sessions', 'POST', {'source': 'file:///etc/passwd'})[0], 400)
                 with patch.object(pc, 'public_source'), patch.object(pc, 'download_source', side_effect=download):
-                    status, response = request('/v1/sessions', 'POST', {'source': 'https://example.org/video.mp4'})
+                    status, response = request('/v1/sessions', 'POST', {'source': 'https://example.org/video.mp4', 'episode': 'seek-retry-fixture'})
                     self.assertEqual(status, 201)
                     session_id = json.loads(response)['id']
                     for _ in range(100):
@@ -185,6 +185,15 @@ class CompanionTests(unittest.TestCase):
                 self.assertEqual({s['codec_name'] for s in streams}, {'h264', 'aac'})
                 self.assertEqual(next(s for s in streams if s['codec_type'] == 'video')['width'], 1920)
                 self.assertEqual(request(path + '/999.ts')[0], 422)
+                # A delayed close from an old player must not stop a reopened copy of the same episode.
+                body = {'source': 'cached', 'episode': 'seek-retry-fixture', 'playback': 'a' * 32}
+                first_id = json.loads(request('/v1/sessions', 'POST', body)[1])['id']
+                body['playback'] = 'b' * 32
+                second_id = json.loads(request('/v1/sessions', 'POST', body)[1])['id']
+                self.assertNotEqual(first_id, second_id)
+                self.assertEqual(request('/v1/sessions/' + first_id, 'DELETE')[0], 404)
+                self.assertEqual(request('/v1/sessions/' + second_id)[0], 200)
+                path = '/v1/sessions/' + second_id
                 directory = app.session.directory
                 self.assertEqual(request(path, 'DELETE')[0], 200)
                 self.assertTrue(directory.exists())
