@@ -48,6 +48,7 @@ def write_shader(cache):
     root = Path(__file__).resolve().parents[1] / "ThirdParty/anime4k-metal/Anime4KMetalCore/Resources/glsl"
     (cache / "anime4k.glsl").write_text("\n".join((root / name).read_text() for name in AA_HQ_SHADERS))
 SESSION_TTL = 1800
+EXPORT_LEASE_SECONDS = 30
 
 
 def pairing_page(pairing, destination):
@@ -190,6 +191,20 @@ def segment_command(ffmpeg, source, output, index, duration, width, height, soft
     return command
 
 
+def export_command(ffmpeg, source, output, duration, width, height, software, progress):
+    command = segment_command(ffmpeg, source, output, 0, duration, width, height, software)
+    # MP4 export needs one encoder lifetime, continuous audio and no TS timestamp offset.
+    for option in ('-an',):
+        command.remove(option)
+    for option in ('-output_ts_offset', '-mpegts_copyts', '-muxdelay'):
+        index = command.index(option)
+        del command[index:index + 2]
+    command[command.index('-f', command.index('-metadata')) + 1] = 'mp4'
+    command[-1:-1] = ['-map', '0:a:0?', '-c:a', 'aac', '-b:a', '192k', '-ac', '2',
+                      '-movflags', '+faststart', '-progress', str(progress)]
+    return command
+
+
 class Session:
     def __init__(self, app, source_url, episode=None, resolution=1080, digest=None):
         self.app = app
@@ -216,6 +231,11 @@ class Session:
         self.export_progress = 0
         self.export_error = None
         self.export_worker = None
+        self.export_cancelled = threading.Event()
+        self.export_process = None
+        self.export_guard = threading.RLock()
+        self.export_done = threading.Event()
+        self.export_touched = time.monotonic()
         self.worker = threading.Thread(target=self.prepare, args=(source_url,), daemon=True)
         if self.status != 'awaiting-upload':
             self.worker.start()
@@ -247,11 +267,11 @@ class Session:
             lines.extend([f'#EXTINF:{length:.6f},', f'{index}.ts'])
         return ('\n'.join(lines + ['#EXT-X-ENDLIST', ''])).encode()
 
-    def segment(self, index):
+    def segment(self, index, exporting=False):
         if self.status != 'ready' or not 0 <= index < math.ceil(self.duration / self.segment_seconds - 1e-9):
             raise ValueError('Segment is not available.')
         with self.lock, self.app.render_lock, keep_awake():
-            if self.cancelled.is_set():
+            if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
                 raise ValueError('Session stopped.')
             target = self.stream_directory / f'{index}.ts'
             if not target.exists():
@@ -266,7 +286,9 @@ class Session:
                 try:
                     process = subprocess.Popen(command, cwd=self.app.cache, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     self.process = process
-                    if self.cancelled.is_set():
+                    if exporting:
+                        self.export_process = process
+                    if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
                         process.terminate()
                     try:
                         process.wait(timeout=90)
@@ -276,9 +298,11 @@ class Session:
                         raise
                     finally:
                         self.process = None
+                        if exporting:
+                            self.export_process = None
                     if process.returncode:
                         raise subprocess.CalledProcessError(process.returncode, command)
-                    if self.cancelled.is_set():
+                    if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
                         raise ValueError('Session stopped.')
                     audio = self.stream_directory / 'audio' / f'{index}.ts'
                     if audio.exists():
@@ -379,26 +403,75 @@ class Session:
             finally:
                 temporary.unlink(missing_ok=True)
 
-    def export(self):
-        with self.lock:
+    def export(self, reuse_segments=True, lease=False):
+        with self.export_guard, self.lock:
             if self.status != 'ready':
                 raise ValueError('Wait for the episode to finish preparing.')
             if self.export_status in ('rendering', 'ready'):
                 return
+            if self.export_worker and self.export_worker.is_alive():
+                raise ValueError('Wait for the previous export to stop.')
+            self.export_cancelled.clear()
+            self.export_done.clear()
+            self.export_touched = time.monotonic()
+            self.export_progress = 0
             self.export_status = 'rendering'
             self.export_error = None
-            self.export_worker = threading.Thread(target=self.render_export, daemon=True)
+            self.export_worker = threading.Thread(target=self.render_export, args=(reuse_segments,), daemon=True)
             self.export_worker.start()
+            if lease:
+                threading.Thread(target=self.watch_export, args=(self.export_worker,), daemon=True).start()
 
-    def render_export(self):
+    def watch_export(self, worker):
+        # A phone that disappears cannot leave an hours-long GPU job running unattended.
+        while worker.is_alive() and not self.export_done.wait(1):
+            if time.monotonic() - self.export_touched > EXPORT_LEASE_SECONDS:
+                try:
+                    self.cancel_export(expected_worker=worker)
+                except ValueError:
+                    pass  # Encoder is stopped; a file-lock cleanup failure remains visible in status.
+                return
+
+    def cancel_export(self, expected_worker=None):
+        with self.export_guard:
+            if expected_worker is not None and self.export_worker is not expected_worker:
+                return
+            self.export_cancelled.set()
+            process = self.export_process
+            if process and process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
+                except OSError:
+                    pass
+            worker = self.export_worker
+            if worker and worker.is_alive():
+                worker.join(timeout=6)
+                if worker.is_alive():
+                    raise ValueError('The PC is still stopping this export. Try Cancel again.')
+            if (self.directory / 'enhanced.partial').exists():
+                raise ValueError('The PC stopped, but its unfinished file is still in use. Try Cancel again.')
+            if self.export_status != 'ready':
+                self.export_status = 'cancelled'
+                self.export_progress = 0
+                self.export_error = None
+
+    def render_export(self, reuse_segments):
         temporary = self.directory / 'enhanced.partial'
+        progress = self.directory / 'export-progress.txt'
+        progress.unlink(missing_ok=True)
         try:
             count = math.ceil(self.duration / self.segment_seconds - 1e-9)
-            for index in range(count):
-                self.segment(index)
-                self.export_progress = (index + 1) / (count + 1)
-            with self.lock, self.app.render_lock, keep_awake():
-                self.app.check_space(sum(p.stat().st_size for p in self.stream_directory.glob('*.ts')))
+            cached = all((self.stream_directory / f'{index}.ts').exists() for index in range(count))
+            if reuse_segments or cached:
+                for index in range(count):
+                    if self.export_cancelled.is_set():
+                        return
+                    self.segment(index, exporting=True)
+                    self.export_progress = (index + 1) / (count + 1)
                 manifest = self.directory / 'segments.txt'
                 manifest.write_text(''.join(f"file 'stream-v2/{index}.ts'\nduration {min(self.segment_seconds, self.duration - index * self.segment_seconds):.6f}\n" for index in range(count)))
                 command = [self.app.ffmpeg, '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file',
@@ -406,20 +479,58 @@ class Session:
                            '-protocol_whitelist', 'file', '-f', 'mov', '-i', str(self.source),
                            '-map', '0:v:0', '-map', '1:a:0?', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
                            '-t', str(self.duration), '-movflags', '+faststart', '-f', 'mp4', str(temporary)]
-                process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                self.process = process
+            else:
+                command = export_command(self.app.ffmpeg, self.source, temporary, self.duration,
+                                         self.width, self.height, self.app.software, progress)
+            with self.app.render_lock, keep_awake():
+                if self.export_cancelled.is_set() or self.cancelled.is_set():
+                    return
+                # Reserve a bounded output budget before starting a full-episode encoder.
+                needed = (sum(p.stat().st_size for p in self.stream_directory.glob('*.ts'))
+                          if reuse_segments or cached else math.ceil(self.duration * (5000000 if self.height > 1080 else 2500000)))
+                used = sum(p.stat().st_size for p in self.directory.rglob('*') if p.is_file())
+                if used + needed > MAX_CACHE_BYTES:
+                    raise ValueError('This export would exceed the 8 GiB episode storage limit. Try 1080p.')
+                self.app.check_space(needed)
+                process = subprocess.Popen(command, cwd=self.app.cache, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.export_process = process
+                started = time.monotonic()
+                position = 0
                 try:
-                    process.wait(timeout=600)
-                    if process.returncode or self.cancelled.is_set():
-                        raise ValueError('Could not finish the enhanced file.')
+                    while process.poll() is None:
+                        if self.export_cancelled.is_set() or self.cancelled.is_set():
+                            process.terminate()
+                            break
+                        if time.monotonic() - started > max(600, self.duration * 3):
+                            raise ValueError('The PC render took too long. Try 1080p.')
+                        if progress.exists():
+                            with progress.open() as report:
+                                report.seek(position)
+                                lines = report.read().splitlines()
+                                position = report.tell()
+                            for line in lines:
+                                if line.startswith('out_time_us='):
+                                    value = line.split('=', 1)[1]
+                                    if value.isdigit():
+                                        self.export_progress = min(.99, int(value) / 1000000 / self.duration)
+                        self.export_cancelled.wait(.2)
+                    if self.export_cancelled.is_set() or self.cancelled.is_set():
+                        return
+                    if process.returncode:
+                        raise ValueError('Could not finish the enhanced file. Check PC storage and FFmpeg.')
                 finally:
                     if process.poll() is None:
-                        process.kill()
-                        process.wait()
-                    self.process = None
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                    self.export_process = None
                 duration, _, _ = probe(self.app.ffprobe, temporary)
                 if abs(duration - self.duration) > max(2, count * .06):
                     raise ValueError('Enhanced file duration did not match the original.')
+                if self.export_cancelled.is_set() or self.cancelled.is_set():
+                    return
                 temporary.replace(self.directory / 'enhanced.mp4')
                 self.export_progress = 1
                 self.export_status = 'ready'
@@ -427,10 +538,30 @@ class Session:
             self.export_status = 'failed'
             self.export_error = str(error) if isinstance(error, ValueError) else 'PC export failed. Check storage and FFmpeg.'
         finally:
-            temporary.unlink(missing_ok=True)
+            # Windows can retain encoder/scanner file handles briefly after termination.
+            for file in (temporary, progress):
+                for attempt in range(20):
+                    try:
+                        file.unlink(missing_ok=True)
+                        break
+                    except PermissionError:
+                        if attempt < 19:
+                            time.sleep(.1)
+                        else:
+                            self.export_error = 'The PC stopped, but its unfinished file is still in use. Try Cancel again.'
+                            self.export_status = 'failed'
+            if self.export_cancelled.is_set() or self.cancelled.is_set():
+                self.export_status = 'ready' if (self.directory / 'enhanced.mp4').exists() else 'cancelled'
+                self.export_progress = 1 if self.export_status == 'ready' else 0
+                self.export_error = None
+                if temporary.exists():
+                    self.export_status = 'failed'
+                    self.export_error = 'The PC stopped, but its unfinished file is still in use. Try Cancel again.'
+            self.export_done.set()
 
     def stop(self):
         self.cancelled.set()
+        self.cancel_export()
         process = self.process
         if process and process.poll() is None:
             try:
@@ -493,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         app = self.server.app
         if self.path == '/v1/status':
-            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ'})
+            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True})
             return
         match = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)(?:/(index\.m3u8|\d+\.ts|enhanced\.mp4))?', self.path)
         with app.lock:
@@ -504,6 +635,7 @@ class Handler(BaseHTTPRequestHandler):
             session.touched = time.monotonic()
         try:
             if match[2] is None:
+                session.export_touched = time.monotonic()
                 self.reply(200, {'id': session.id, 'status': session.status, 'error': session.error, 'duration': session.duration, 'exportStatus': session.export_status,
                                  'exportProgress': session.export_progress, 'exportError': session.export_error})
             elif session.status != 'ready':
@@ -530,16 +662,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return
-        export = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)/export', self.path)
+        export = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)/export(/cancel)?', self.path)
         if export:
             with self.server.app.lock:
                 session = self.server.app.session
                 if not session or session.id != export[1]:
-                    self.reply(404, {'error': 'Session expired.'})
+                    self.reply(200 if export[2] else 404, {'status': 'cancelled'} if export[2] else {'error': 'Session expired.'})
                     return
                 try:
-                    session.export()
-                    self.reply(202, {'status': session.export_status})
+                    if export[2]:
+                        session.cancel_export()
+                        self.reply(200, {'status': session.export_status})
+                    else:
+                        length = int(self.headers.get('Content-Length', '0'))
+                        if self.headers.get('Transfer-Encoding') or not 0 <= length <= 1024:
+                            raise ValueError('Invalid export request.')
+                        body = json.loads(self.rfile.read(length)) if length else {}
+                        if not isinstance(body, dict):
+                            raise ValueError('Invalid export request.')
+                        reuse = body.get('reuseSegments', 'true')
+                        if reuse not in ('true', 'false'):
+                            raise ValueError('Invalid export mode.')
+                        session.export(reuse_segments=reuse == 'true', lease=True)
+                        self.reply(202, {'status': session.export_status})
                 except ValueError as error:
                     self.reply(409, {'error': str(error)})
             return
@@ -613,9 +758,6 @@ class Handler(BaseHTTPRequestHandler):
             session = self.server.app.session
             if not session or self.path != '/v1/sessions/' + session.id:
                 self.reply(404, {'error': 'Session not found.'})
-                return
-            if session.export_status == 'rendering':
-                self.reply(200, {'detached': True})
                 return
             self.server.app.session = None
         session.stop()

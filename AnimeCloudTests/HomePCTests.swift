@@ -131,7 +131,11 @@ final class HomePCTests: XCTestCase {
         let playback = try await HomePCPlayback.create(source: source, pairing: pairing, episodeID: "uploaded-offline-test")
         defer { playback.stop() }
         _ = try await playback.prepare()
-        _ = try await playback.client.json("/v1/sessions/\(playback.id)/export", method: "POST")
+        let capabilities = try await playback.client.json("/v1/status")
+        XCTAssertEqual(capabilities.cancellableExports, true)
+        try await playback.cancelExport()
+        _ = try await playback.client.json("/v1/sessions/\(playback.id)/export", method: "POST",
+            body: ["reuseSegments": "false"])
         for _ in 0..<180 {
             let status = try await playback.client.json("/v1/sessions/\(playback.id)")
             if status.exportStatus == "failed" { XCTFail(status.exportError ?? "Export failed"); return }

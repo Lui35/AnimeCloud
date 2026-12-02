@@ -108,6 +108,8 @@ jobs:
 
             The PC now runs full Anime4K A+A HQ with 1080p/4K output. In the player, open Playback source to use the PC for downloaded episodes or save an enhanced copy back to the phone. Originals stay intact; the PC retains work for reuse. Keep the app open during transfers. Public HTTPS MP4 or verified phone MP4 uploads up to 1 GiB are supported; offline HLS conversion depends on iOS. Sustained playback, large transfers, and battery savings still need device testing.
 
+            Saving new enhanced copies now renders continuously to reduce repeated GPU/encoder startup. Cancel stops the PC render as well as the phone transfer; unfinished output is removed. If the phone stops checking in for 30 seconds, the PC cancels the export. Update both the iPhone app and companion for the new cancel UI. Existing stream playback reuses cached sections.
+
             Use the accompanying `.sha256` file to verify the download with `shasum -a 256 -c <filename>.sha256`.
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then

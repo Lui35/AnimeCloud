@@ -163,6 +163,7 @@ struct HomePCResponse: Decodable {
     var mode: String?
     var version: Int?
     var apiVersion: Int?
+    var cancellableExports: Bool?
     var duration: Double?
     var exportStatus: String?
     var exportProgress: Double?
@@ -384,6 +385,10 @@ final class HomePCPlayback {
         throw HomePCError.message("PC preparation timed out. Try original playback.")
     }
 
+    func cancelExport() async throws {
+        _ = try await client.json("/v1/sessions/\(id)/export/cancel", method: "POST")
+    }
+
     func stop() {
         guard !stopped else { return }
         stopped = true
@@ -580,6 +585,9 @@ struct HomePCSaveView: View {
     @State private var progress: Double = 0
     @State private var finished = false
     @State private var failed = false
+    @State private var cancelling = false
+    @State private var activePlayback: HomePCPlayback?
+    @State private var operation: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
@@ -592,16 +600,42 @@ struct HomePCSaveView: View {
                 Text("Keep AnimeCloud open for the transfer. Your original stays intact. The PC keeps its enhanced copy for reuse.")
                     .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if !finished && !failed {
-                    Text("Cancelling closes the phone transfer. A render already started on the PC can finish there.")
+                    Text("Cancel stops the PC render and the phone transfer.")
                         .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
             }.padding(28)
             .toolbar { ToolbarItem(placement: .confirmationAction) {
-                Button(finished || failed ? "Done" : "Cancel") { dismiss() }
+                Button(finished || failed ? "Done" : cancelling ? "Stopping…" : "Cancel") {
+                    if finished || failed { dismiss() }
+                    else { cancelSave() }
+                }.disabled(cancelling)
             } }
         }
         .interactiveDismissDisabled(!finished && !failed)
         .task {
+            let worker = Task { @MainActor in await save() }
+            operation = worker
+            await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        }
+    }
+
+    @MainActor private func cancelSave() {
+        cancelling = true
+        operation?.cancel()
+        message = "Stopping the PC render and phone transfer…"
+        Task { @MainActor in
+            do {
+                if let activePlayback { try await activePlayback.cancelExport() }
+                dismiss()
+            } catch {
+                cancelling = false
+                failed = true
+                message = "Could not reach the PC to confirm cancellation. A render stops after 30 seconds without phone updates. You can close this sheet."
+            }
+        }
+    }
+
+    @MainActor private func save() async {
             var created: HomePCPlayback?
             var downloaded: URL?
             defer {
@@ -616,10 +650,20 @@ struct HomePCSaveView: View {
                     created = playback
                     _ = try await playback.prepare()
                 }
-                _ = try await playback.client.json("/v1/sessions/\(playback.id)/export", method: "POST")
+                activePlayback = playback
+                try Task.checkCancellation()
+                guard try await playback.client.json("/v1/status").cancellableExports == true else {
+                    throw HomePCError.message("Update the Windows companion to save with real PC cancellation.")
+                }
+                try Task.checkCancellation()
+                _ = try await playback.client.json("/v1/sessions/\(playback.id)/export", method: "POST",
+                    body: ["reuseSegments": existing == nil ? "false" : "true"])
                 for _ in 0..<14400 {
                     try Task.checkCancellation()
                     let status = try await playback.client.json("/v1/sessions/\(playback.id)")
+                    if status.exportStatus == "cancelled" {
+                        throw HomePCError.message("PC rendering was cancelled. Start saving again.")
+                    }
                     if status.exportStatus == "failed" {
                         throw HomePCError.message(status.exportError ?? "The PC could not finish this copy.")
                     }
@@ -648,12 +692,12 @@ struct HomePCSaveView: View {
                     }
                     try await Task.sleep(for: .seconds(2))
                 }
-                throw HomePCError.message("The PC took too long. Its saved work can be reused when you try again.")
+                throw HomePCError.message("The PC took too long. Try 1080p or check the PC before saving again.")
             } catch is CancellationError { }
             catch {
+                guard !Task.isCancelled else { return }
                 failed = true
                 message = (error as? HomePCError)?.errorDescription ?? "Could not save the enhanced copy. Check PC storage, phone storage and Wi-Fi, then try again. Your original is intact."
             }
-        }
     }
 }

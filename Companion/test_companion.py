@@ -7,6 +7,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -195,7 +196,41 @@ class CompanionTests(unittest.TestCase):
                 self.assertFalse((app.session.directory / 'source.mp4').exists())
                 self.assertEqual(request(upload_path + '/source', 'PUT', b'unauthorized', auth=False)[0], 401)
                 self.assertEqual(request(upload_path + '/source', 'PUT', data)[0], 200)
-                self.assertEqual(request(upload_path + '/export', 'POST')[0], 202)
+                self.assertTrue(json.loads(request('/v1/status')[1])['cancellableExports'])
+                # A real long-running encoder process must end when the authenticated phone cancels.
+                partial = app.session.directory / 'enhanced.partial'
+                slow = [sys.executable, '-c',
+                        'import sys,time;from pathlib import Path;Path(sys.argv[1]).write_bytes(b"partial");time.sleep(60)', str(partial)]
+                with patch.object(pc, 'export_command', return_value=slow):
+                    self.assertEqual(request(upload_path + '/export', 'POST', {'reuseSegments': 'false'})[0], 202)
+                    for _ in range(100):
+                        if app.session.export_process is not None: break
+                        time.sleep(.02)
+                    process = app.session.export_process
+                    self.assertIsNotNone(process)
+                    self.assertEqual(request(upload_path + '/export/cancel', 'POST', auth=False)[0], 401)
+                    started = time.monotonic()
+                    self.assertEqual(request(upload_path + '/export/cancel', 'POST')[0], 200)
+                    self.assertLess(time.monotonic() - started, 8)
+                    self.assertIsNotNone(process.poll())
+                    self.assertEqual(app.session.export_status, 'cancelled')
+                    self.assertFalse(partial.exists())
+                    self.assertEqual(app.session.source.read_bytes(), data)
+                    self.assertEqual(request(upload_path + '/export/cancel', 'POST')[0], 200)
+                    self.assertEqual(request(upload_path + '/index.m3u8')[0], 200)
+                    # If the phone vanishes, stop the export after its status-poll lease expires.
+                    self.assertEqual(request(upload_path + '/export', 'POST', {'reuseSegments': 'false'})[0], 202)
+                    for _ in range(100):
+                        if app.session.export_process is not None: break
+                        time.sleep(.02)
+                    abandoned = app.session.export_process
+                    self.assertIsNotNone(abandoned)
+                    app.session.export_touched = time.monotonic() - pc.EXPORT_LEASE_SECONDS - 1
+                    app.session.export_worker.join(timeout=5)
+                    self.assertEqual(app.session.export_status, 'cancelled')
+                    self.assertIsNotNone(abandoned.poll())
+                    self.assertFalse(partial.exists())
+                self.assertEqual(request(upload_path + '/export', 'POST', {'reuseSegments': 'false'})[0], 202)
                 for _ in range(600):
                     result = json.loads(request(upload_path)[1])
                     if result['exportStatus'] != 'rendering':
