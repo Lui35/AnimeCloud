@@ -868,26 +868,8 @@ struct PlayerSheet: View {
         if let cached = try await HomePCPlayback.cached(episodeID: episode.id, pairing: pairing, resolution: resolution) {
             return cached
         }
-        var source: URL
-        var temporary: URL?
-        defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
-        if let local = model.downloads.originalURL(for: episode.id) {
-            if model.downloads.records[episode.id]?.isHLS == true {
-                preparationMessage = "Preparing your downloaded episode for the PC…"
-                let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-                temporary = directory
-                let root = try await model.downloads.exportVideos([episode.id], to: directory)
-                let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey])
-                guard let exported = files?.allObjects.compactMap({ $0 as? URL }).first(where: { $0.pathExtension == "mp4" }) else {
-                    throw DownloadError.exportUnsupported
-                }
-                source = exported
-            } else { source = local }
-            preparationMessage = "Connecting to PC and sending the download if needed…"
-        } else {
-            preparationMessage = "Preparing episode on your PC…"
-            source = try await model.api.playback(epID: episode.id, quality: "1").url
-        }
+        preparationMessage = "Getting a video link for your PC…"
+        let source = try await model.api.playback(epID: episode.id, quality: "1").url
         return try await HomePCPlayback.create(source: source, pairing: pairing, episodeID: episode.id, resolution: resolution)
     }
 
@@ -958,7 +940,7 @@ struct PlayerSheet: View {
             let item = AVPlayerItem(asset: asset)
             let newPlayer = AVPlayer(playerItem: item)
             if usesHomePC {
-                item.preferredForwardBufferDuration = 24
+                item.preferredForwardBufferDuration = 6
                 newPlayer.allowsExternalPlayback = false
             }
             newPlayer.automaticallyWaitsToMinimizeStalling = true

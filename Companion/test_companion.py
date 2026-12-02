@@ -1,4 +1,5 @@
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import hashlib
 import json
@@ -80,6 +81,11 @@ class CompanionTests(unittest.TestCase):
                 (session.directory / '0.ts').write_bytes(b'old broken audio')
                 for index in (2, 0, 1):
                     session.segment(index)
+                # Cached seeking must not wait behind an unrelated render/export.
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    with session.lock, app.render_lock:
+                        cached = executor.submit(session.segment, 0)
+                        self.assertEqual(cached.result(timeout=1), (session.stream_directory / '0.ts').read_bytes())
                 previous = {}
                 for index in range(3):
                     result = subprocess.run(['ffprobe', '-v', 'error', '-show_packets', '-show_entries',

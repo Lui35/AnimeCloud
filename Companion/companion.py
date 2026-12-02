@@ -267,9 +267,20 @@ class Session:
             lines.extend([f'#EXTINF:{length:.6f},', f'{index}.ts'])
         return ('\n'.join(lines + ['#EXT-X-ENDLIST', ''])).encode()
 
+    def read_segment(self, target):
+        if target.stat().st_size > 64 * 1024 ** 2:
+            raise ValueError('Segment exceeds the prototype size limit.')
+        return target.read_bytes()
+
     def segment(self, index, exporting=False):
         if self.status != 'ready' or not 0 <= index < math.ceil(self.duration / self.segment_seconds - 1e-9):
             raise ValueError('Segment is not available.')
+        if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
+            raise ValueError('Session stopped.')
+        target = self.stream_directory / f'{index}.ts'
+        # Completed files are atomic and immutable; a cache hit must not queue behind GPU work.
+        if target.exists():
+            return self.read_segment(target)
         with self.lock, self.app.render_lock, keep_awake():
             if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
                 raise ValueError('Session stopped.')
@@ -319,9 +330,7 @@ class Session:
                     raise ValueError('Enhancement failed. Check NVIDIA drivers, NVENC, Vulkan and FFmpeg libplacebo support.') from None
                 finally:
                     video.unlink(missing_ok=True)
-            if target.stat().st_size > 64 * 1024 ** 2:
-                raise ValueError('Segment exceeds the prototype size limit.')
-            return target.read_bytes()
+            return self.read_segment(target)
 
     def prepare_stream(self):
         info = subprocess.run([self.app.ffprobe, '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
@@ -345,16 +354,26 @@ class Session:
         if (audio / 'index.m3u8').exists():
             return
         self.app.check_space(math.ceil(self.duration * 32000) + 1024 ** 2)
-        if not any(stream['codec_type'] == 'audio' for stream in streams):
+        audio_stream = next((stream for stream in streams if stream['codec_type'] == 'audio'), None)
+        if audio_stream is None:
             return
         partial = self.stream_directory / 'audio.partial'
         shutil.rmtree(partial, ignore_errors=True)
         partial.mkdir()
-        # One AAC encoder for the whole episode retains overlap/priming state across every cut.
+        # Preserve compatible AAC packets instead of encoding the whole episode before playback.
+        try:
+            copy_audio = (audio_stream.get('codec_name') == 'aac' and audio_stream.get('profile') == 'LC'
+                          and audio_stream.get('channels') in (1, 2)
+                          and int(audio_stream.get('sample_rate', 0)) in (44100, 48000)
+                          and abs(float(audio_stream.get('start_time', 0))) < .001
+                          and abs(float(audio_stream.get('duration', 0)) - self.duration) < .1)
+        except (ValueError, TypeError):
+            copy_audio = False
         command = [self.app.ffmpeg, '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file',
-                   '-f', 'mov', '-i', str(self.source), '-map', '0:a:0', '-vn', '-sn', '-dn',
-                   '-af', 'aresample=48000:async=1:first_pts=0,apad', '-c:a', 'aac', '-b:a', '192k', '-ac', '2',
-                   '-t', str(self.duration), '-output_ts_offset', '1', '-f', 'hls',
+                   '-f', 'mov', '-i', str(self.source), '-map', '0:a:0', '-vn', '-sn', '-dn']
+        command += (['-c:a', 'copy'] if copy_audio else
+                    ['-af', 'aresample=48000:async=1:first_pts=0,apad', '-c:a', 'aac', '-b:a', '192k', '-ac', '2'])
+        command += ['-t', str(self.duration), '-output_ts_offset', '1', '-f', 'hls',
                    '-hls_time', str(self.segment_seconds), '-hls_list_size', '0', '-hls_playlist_type', 'vod',
                    '-hls_segment_options', 'mpegts_copyts=1:mpegts_flags=+resend_headers',
                    '-hls_segment_filename', str(partial / '%d.ts'), str(partial / 'index.m3u8')]

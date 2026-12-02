@@ -1,6 +1,6 @@
 # AnimeCloud Home PC · A+A HQ preview
 
-Windows/NVIDIA enhances episodes with the complete Anime4K **Mode A+A HQ** shader chain and streams H.264/AAC HLS to the paired iPhone over your home network. Downloaded phone episodes can be sent to the PC, and enhanced MP4 copies can be saved back to the phone without replacing the originals.
+Windows/NVIDIA enhances episodes with the complete Anime4K **Mode A+A HQ** shader chain and streams H.264/AAC HLS to the paired iPhone over your home network. The phone sends a video link, never its downloaded episode file. Enhanced MP4 copies can be saved back to the phone without replacing the originals.
 
 ## Windows setup
 
@@ -27,7 +27,7 @@ Advanced launch:
 Open an episode, leave full screen if needed, and tap **Playback source** (two overlapping rectangles):
 
 - **Play original download / stream** keeps the existing playback path.
-- **Play enhanced on PC · A+A HQ** uses the paired PC even when the phone has an original download. Direct MP4 downloads upload once with SHA-256 verification; offline HLS downloads are converted to MP4 using the app's existing export support where iOS permits it. If conversion is unavailable, the original remains playable.
+- **Play enhanced on PC · A+A HQ** reuses a saved PC source first. Otherwise, the app fetches a fresh online video link and the PC downloads it directly, even when the phone has an original download. The phone never uploads or converts its original. If no PC copy or working online link is available, use original playback.
 - **Save enhanced copy to phone** uses one continuous A+A HQ render for a new save, avoiding shader/encoder restarts every six seconds. While watching a PC stream, it reuses/generates stream sections so playback can continue; fully cached sections are assembled without rerendering. The completed MP4 then transfers to the phone. The app checks playability and duration before storing it separately from the original. Keep the app open for the transfer. PC rendering progress is shown; transfer/verification is indeterminate.
 - **Play saved enhanced copy** plays the local enhanced file with phone Anime4K disabled. Copies also appear in Downloads. If an original download is present, ordinary opening still plays it until you select the enhanced copy.
 
@@ -45,11 +45,11 @@ The phone stores enhanced copies alongside download records and retains original
 
 ## Boundaries and validation
 
-- LAN only; exact certificate pinning and bearer authentication cover APIs, uploads and downloads. The private pairing QR/link grants companion access. Keep it private. Each restart changes it; re-pair the phone.
+- LAN only; exact certificate pinning and bearer authentication cover APIs and enhanced-copy downloads. The private pairing QR/link grants companion access. Keep it private. Each restart changes it; re-pair the phone.
 - Network sources must be public HTTPS direct MP4, up to 1 GiB and four hours. Every redirect/DNS destination is validated; connections pin the checked public IP while retaining hostname TLS verification. FFmpeg receives only local files and a file-only protocol whitelist.
-- Phone uploads are authenticated, length-bounded MP4 files up to 1 GiB, with SHA-256 and ffprobe validation. HLS packages are never sent directly to FFmpeg. DRM and separate subtitle tracks are unsupported; burned-in subtitles remain.
+- The current phone app accepts only HTTPS video links for PC enhancement. The companion retains the authenticated, size-bounded legacy upload endpoint for older apps. Update the phone app to stop phone-file uploads. HLS packages are never sent directly to FFmpeg. DRM and separate subtitle tracks are unsupported; burned-in subtitles remain.
 - The phone media bridge binds only to 127.0.0.1. PC streams cannot use AirPlay to a separate receiver. Picture in Picture/background behavior needs physical-device testing.
-- Segments are approximately six seconds and align to whole source frames (6.006 seconds at 23.976 fps). Audio is encoded once per episode, then remuxed into video sections with continuous timestamps; the playlist no longer resets the decoder at every join. Audio preparation can add time before first playback. Old source uploads remain reusable; old stream chunks are ignored. Long-session boundaries, audio sync, HDR/color handling, sustained 4K performance, large transfers and battery savings need real-device checks. Saving enhanced copies is a foreground phone operation, not a resumable background transfer.
+- Segments are approximately six seconds and align to whole source frames (6.006 seconds at 23.976 fps). Compatible AAC is copied without re-encoding; other audio is encoded once per episode. Audio is then remuxed into video sections with continuous timestamps; the playlist no longer resets the decoder at every join. Uncached sources still download completely before playback; uncached sections still require A+A HQ rendering. The phone requests six seconds of forward buffering, and cached sections bypass the GPU render queue. Old source uploads remain reusable; old stream chunks are ignored. Long-session boundaries, audio sync, HDR/color handling, sustained 4K performance, large transfers and battery savings need real-device checks. Saving enhanced copies is a foreground phone operation, not a resumable background transfer.
 
 Development checks:
 
@@ -60,8 +60,10 @@ python3 -m venv /tmp/animecloud-companion-venv
 /tmp/animecloud-companion-venv/bin/python Companion/integration_fixture.py
 ```
 
-The fixture serves only a generated clip on loopback and bypasses production disk reservations so small test clips work on development machines. Run HomePCTests on the simulator to verify certificate rejection, HLS playback/seeking, upload, offline MP4 download and separate-copy persistence. Fixture/software mode does not run Anime4K or NVIDIA.
+The fixture serves only a generated clip on loopback and bypasses production disk reservations so small test clips work on development machines. Run HomePCTests on the simulator to verify certificate rejection, HLS playback/seeking, link-only requests, rejection of phone files before connection, offline MP4 download and separate-copy persistence. Fixture/software mode does not run Anime4K or NVIDIA.
 
 Validation: the v1.11.0 baseline passed 75 iOS tests and both release-feed tests. The audio-boundary fix passes all six companion tests on macOS and Windows, including packet continuity and decoded-audio comparison, plus all four iOS simulator transport/playback/export tests. On the RTX 5070 Ti, a generated 30-second 1080p/23.976 fps clip enhanced to 4K A+A HQ rendered each section in 4.31–4.39 seconds; all five sections retained continuous audio/video timestamps, decoded audio matched the continuous reference across joins, and MP4 export succeeded. These are synthetic checks, not sustained episode benchmarks. Physical-phone large transfers, HLS conversion, listening checks and sustained quality/performance remain device checks.
 
 The v1.12.0 save path was checked on RTX 5070 Ti using the same generated 30-second 1080p clip enhanced to 4K A+A HQ: continuous export took 11.49 seconds versus 22.93 seconds with section rendering. Cancelling an active NVIDIA encode stopped it in 0.124 seconds and removed its partial output. These synthetic results do not guarantee full-episode timings. Cancellation, lost-phone expiry, retry and original-source preservation are covered by the companion regression tests.
+
+The v1.12.1 link-only/latency fix passed five iOS simulator HomePC tests and six companion tests, including cached access while render locks are held. On the RTX 5070 Ti, preparation of the compatible AAC track in an existing 24-minute PC source took 1.18 seconds versus 16.12 seconds with re-encoding. New 4K A+A HQ sections took 3.38–4.18 seconds and cached reads about 2 ms in that check. These timings exclude source downloading and phone buffering; physical-phone startup and seeking remain device checks.

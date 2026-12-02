@@ -117,7 +117,7 @@ final class HomePCClient: @unchecked Sendable {
     }
 
     private func transferRequest(_ path: String, method: String) throws -> URLRequest {
-        guard path.range(of: #"^/v1/sessions/[A-Za-z0-9_-]{20,64}/(source|enhanced\.mp4)$"#, options: .regularExpression) != nil,
+        guard path.range(of: #"^/v1/sessions/[A-Za-z0-9_-]{20,64}/enhanced\.mp4$"#, options: .regularExpression) != nil,
               let url = URL(string: "https://\(pairing.host):\(pairing.port)\(path)") else {
             throw HomePCError.message("Invalid PC transfer.")
         }
@@ -125,16 +125,6 @@ final class HomePCClient: @unchecked Sendable {
         request.httpMethod = method
         request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
         return request
-    }
-
-    func upload(_ file: URL, id: String) async throws {
-        var request = try transferRequest("/v1/sessions/\(id)/source", method: "PUT")
-        request.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
-        request.setValue(String(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0), forHTTPHeaderField: "Content-Length")
-        let (data, response) = try await session.upload(for: request, fromFile: file)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw HomePCError.message((try? JSONDecoder().decode(HomePCResponse.self, from: data))?.error ?? "Could not upload the episode to your PC.")
-        }
     }
 
     func download(id: String) async throws -> URL {
@@ -336,36 +326,22 @@ final class HomePCPlayback {
     }
 
     static func create(source: URL, pairing: HomePCPairing, episodeID: String? = nil, resolution: String = "1080") async throws -> HomePCPlayback {
+        guard source.scheme?.lowercased() == "https", let host = source.host, !host.isEmpty,
+              source.user == nil, source.password == nil else {
+            throw HomePCError.message("PC enhancement needs an online HTTPS video link. Your original download remains playable.")
+        }
         let client = HomePCClient(pairing: pairing)
         let capability = try await client.json("/v1/status")
         guard capability.apiVersion == 2 else {
-            throw HomePCError.message("Update the Windows companion for A+A HQ and downloaded episodes.")
+            throw HomePCError.message("Update the Windows companion for A+A HQ playback.")
         }
-        var body = ["source": source.isFileURL ? "upload" : source.absoluteString, "resolution": resolution]
+        var body = ["source": source.absoluteString, "resolution": resolution]
         if let episodeID { body["episode"] = episodeID }
-        if source.isFileURL {
-            let hashing = Task.detached(priority: .utility) { () throws -> String in
-                let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                guard size > 0, size <= 1024 * 1024 * 1024 else {
-                    throw HomePCError.message("PC uploads support MP4 files up to 1 GiB.")
-                }
-                let handle = try FileHandle(forReadingFrom: source)
-                defer { try? handle.close() }
-                var hash = SHA256()
-                while let data = try handle.read(upToCount: 256 * 1024), !data.isEmpty {
-                    try Task.checkCancellation()
-                    hash.update(data: data)
-                }
-                return hash.finalize().map { String(format: "%02x", $0) }.joined()
-            }
-            body["sha256"] = try await withTaskCancellationHandler { try await hashing.value } onCancel: { hashing.cancel() }
-        }
         let response = try await client.json("/v1/sessions", method: "POST", body: body)
         guard let id = response.id, id.range(of: #"^[A-Za-z0-9_-]{20,64}$"#, options: .regularExpression) != nil else {
             throw HomePCError.message("The PC returned an invalid session.")
         }
         let playback = HomePCPlayback(client: client, id: id, resolution: resolution)
-        if response.status == "awaiting-upload" { try await client.upload(source, id: id) }
         return playback
     }
 

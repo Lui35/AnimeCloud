@@ -106,9 +106,11 @@ jobs:
 
             A+A HQ and offline copies: extract AnimeCloud-HomePC.zip on a Windows NVIDIA PC and run Companion/Start-Companion.cmd. Install Python and a full FFmpeg build first (see the included README). On iPhone, open You → Home PC enhancement → Scan PC QR code, scan the private PC pairing page, then tap Pair PC. Keep the PC awake on the same home network while watching.
 
-            The PC now runs full Anime4K A+A HQ with 1080p/4K output. In the player, open Playback source to use the PC for downloaded episodes or save an enhanced copy back to the phone. Originals stay intact; the PC retains work for reuse. Keep the app open during transfers. Public HTTPS MP4 or verified phone MP4 uploads up to 1 GiB are supported; offline HLS conversion depends on iOS. Sustained playback, large transfers, and battery savings still need device testing.
+            The PC now runs full Anime4K A+A HQ with 1080p/4K output. In the player, open Playback source to use the PC for downloaded episodes or save an enhanced copy back to the phone. Originals stay intact; the PC retains work for reuse. Keep the app open during transfers. The phone now sends only a fresh HTTPS video link, even for downloaded episodes; existing PC copies are reused first. The PC downloads the source directly. There is no phone-file upload fallback. Sustained playback, large transfers, and battery savings still need device testing.
 
             Saving new enhanced copies now renders continuously to reduce repeated GPU/encoder startup. Cancel stops the PC render as well as the phone transfer; unfinished output is removed. If the phone stops checking in for 30 seconds, the PC cancels the export. Update both the iPhone app and companion for the new cancel UI. Existing stream playback reuses cached sections.
+
+            Startup and seeking now request less forward buffering, preserve compatible AAC without re-encoding, and serve cached sections without waiting behind GPU work. Uncached sources still download before playback, and new sections still need A+A HQ rendering. Update both app and companion.
 
             Use the accompanying `.sha256` file to verify the download with `shasum -a 256 -c <filename>.sha256`.
         run: |

@@ -118,7 +118,21 @@ final class HomePCTests: XCTestCase {
     }
 
     @MainActor
-    func testUploadedEpisodeCanBeSavedOfflineIfFixtureRunning() async throws {
+    func testPhoneFilesAreRejectedBeforePCConnection() async throws {
+        let pairing = try HomePCPairing(link: link(host: "127.0.0.1"))
+        for source in [URL(fileURLWithPath: "/nonexistent-phone-episode.mp4"),
+                       URL(string: "http://example.invalid/episode.mp4")!] {
+            do {
+                _ = try await HomePCPlayback.create(source: source, pairing: pairing)
+                XCTFail("PC enhancement must require an online video link.")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("HTTPS video link"), error.localizedDescription)
+            }
+        }
+    }
+
+    @MainActor
+    func testLinkedEpisodeCanBeSavedOfflineIfFixtureRunning() async throws {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:47990/pairing")!)
         request.timeoutInterval = 1
         let data: Data
@@ -126,9 +140,8 @@ final class HomePCTests: XCTestCase {
         catch { throw XCTSkip("Local companion fixture is not running.") }
         let info = try JSONDecoder().decode([String: String].self, from: data)
         let pairing = try HomePCPairing(link: XCTUnwrap(info["link"]))
-        let (source, _) = try await URLSession.shared.download(from: URL(string: "http://127.0.0.1:47990/sample.mp4")!)
-        defer { try? FileManager.default.removeItem(at: source) }
-        let playback = try await HomePCPlayback.create(source: source, pairing: pairing, episodeID: "uploaded-offline-test")
+        let source = URL(string: "https://example.invalid/sample.mp4")!
+        let playback = try await HomePCPlayback.create(source: source, pairing: pairing, episodeID: "linked-offline-test")
         defer { playback.stop() }
         _ = try await playback.prepare()
         let capabilities = try await playback.client.json("/v1/status")
@@ -147,7 +160,7 @@ final class HomePCTests: XCTestCase {
                 XCTAssertTrue(playable)
                 let duration = try await asset.load(.duration).seconds
                 XCTAssertEqual(duration, 18, accuracy: 0.25)
-                let cached = try await HomePCPlayback.cached(episodeID: "uploaded-offline-test", pairing: pairing, resolution: "1080")
+                let cached = try await HomePCPlayback.cached(episodeID: "linked-offline-test", pairing: pairing, resolution: "1080")
                 XCTAssertEqual(cached?.id, playback.id)
                 cached?.stop()
                 return
