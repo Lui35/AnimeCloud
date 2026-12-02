@@ -171,9 +171,9 @@ AnimeCloud/
 
 ## Home PC enhancement preview
 
-The Windows/NVIDIA companion runs full **Anime4K A+A HQ**, with **1080p or 4K** output. Pair using **You → Home PC enhancement → Scan PC QR code**. In the player’s **Playback source** menu, choose **Play enhanced on PC** to use original phone downloads too, or **Save enhanced copy to phone** for offline viewing with the PC off. Originals remain intact. Existing PC work is reused before fetching or uploading the source again.
+The Windows/NVIDIA companion runs full **Anime4K A+A HQ**, with **1080p or 4K** output. Pair using **You → Home PC enhancement → Scan PC QR code**. In the player’s **Playback source** menu, choose **Play enhanced on PC** to use original phone downloads too, or **Save enhanced copy to phone** for offline viewing with the PC off. Originals remain intact. Existing PC work is reused first; otherwise the phone sends only a fresh video link and the PC fetches needed byte ranges directly. Compatible sources can start without downloading the whole episode.
 
-See [Windows setup, quality settings and storage limits](Companion/README.md). Keep the PC running on the same home network during PC playback and transfers, and the phone app open while saving. Direct HTTPS MP4 sources and verified MP4 uploads up to 1 GiB are supported; offline HLS conversion depends on iOS. Real-episode 4K performance, long-session audio sync and battery savings need device testing.
+See [Windows setup, quality settings and storage limits](Companion/README.md). Keep the PC running on the same home network during PC playback and transfers, and the phone app open while saving. Pairing survives normal companion restarts. The terminal lists adapter addresses (press **I** to refresh), including an active hotspot; persistent logs are in **%LOCALAPPDATA%\AnimeCloud\logs**. Direct HTTPS MP4 sources up to 1 GiB are supported; offline HLS conversion depends on iOS. Real-episode 4K performance, long-session audio sync and battery savings need device testing.
 
 ## Backend notice
 

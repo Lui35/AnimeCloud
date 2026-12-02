@@ -9,7 +9,7 @@ import zipfile
 def package(destination):
     root = Path(__file__).resolve().parents[1]
     files = [root / 'Companion' / name for name in (
-        'companion.py', 'requirements.txt', 'Start-Companion.cmd', 'Start-Companion.ps1',
+        'companion.py', 'source_cache.py', 'requirements.txt', 'Start-Companion.cmd', 'Start-Companion.ps1',
         'README.md', 'test_companion.py', 'integration_fixture.py')]
     import ast
     module = ast.parse((root / 'Companion/companion.py').read_text())

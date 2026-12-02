@@ -41,6 +41,13 @@ final class HomePCTests: XCTestCase {
         }
     }
 
+    func testSourcePreparationReportsDownloadProgressSafely() throws {
+        let response = try JSONDecoder().decode(HomePCResponse.self, from: Data(#"{"stage":"Downloading video directly on PC","downloadBytes":1048576,"downloadTotal":2097152}"#.utf8))
+        XCTAssertTrue(response.preparationMessage.contains("50%"))
+        let unknown = try JSONDecoder().decode(HomePCResponse.self, from: Data(#"{"stage":"Downloading video directly on PC","downloadBytes":1048576,"downloadTotal":0}"#.utf8))
+        XCTAssertFalse(unknown.preparationMessage.contains("%"))
+    }
+
     @MainActor
     func testLocalCompanionPlaybackIfFixtureRunning() async throws {
         // Optional integration: run Companion/integration_fixture.py on the simulator's Mac.
@@ -68,7 +75,9 @@ final class HomePCTests: XCTestCase {
         expiredBridge.stop()
         let playback = try await HomePCPlayback.create(source: URL(string: "https://example.invalid/sample.mp4")!, pairing: pairing)
         defer { playback.stop() }
-        let url = try await playback.prepare()
+        var preparationMessages = [String]()
+        let url = try await playback.prepare { preparationMessages.append($0) }
+        XCTAssertFalse(preparationMessages.isEmpty)
         XCTAssertEqual(url.host, "127.0.0.1")
         let asset = AVURLAsset(url: url)
         let playable = try await asset.load(.isPlayable)

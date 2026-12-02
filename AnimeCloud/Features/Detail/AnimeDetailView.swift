@@ -916,10 +916,13 @@ struct PlayerSheet: View {
             let local = model.downloads.localURL(for: episode.id)
             if forceHomePC || (!bypassHomePC && local == nil && !downloadedPlayback && settings.enabled && settings.pairing != nil) {
                 usesHomePC = true
+                updateDisplaySleep()
                 let session = try await createPCSession()
                 guard requestIsCurrent(requestID) else { session.stop(); return }
                 homePCSession = session
-                url = try await session.prepare()
+                url = try await session.prepare { message in
+                    if requestIsCurrent(requestID) { preparationMessage = message }
+                }
             } else if preferEnhancedDownload, let enhanced = model.downloads.enhancedURL(for: episode.id) {
                 url = enhanced
             } else if let local {
@@ -971,6 +974,7 @@ struct PlayerSheet: View {
             homePCSession?.stop()
             homePCSession = nil
             self.error = playbackMessage(for: error)
+            updateDisplaySleep()
         }
     }
 
@@ -1155,7 +1159,7 @@ struct PlayerSheet: View {
 
     private func updateDisplaySleep() {
         displaySleep.update(
-            isPlaybackActive: isPlayerVisible && player != nil && player?.timeControlStatus != .paused,
+            isPlaybackActive: isPlayerVisible && ((usesHomePC && player == nil && error == nil) || (player != nil && player?.timeControlStatus != .paused)),
             isAppActive: UIApplication.shared.applicationState == .active
         )
     }

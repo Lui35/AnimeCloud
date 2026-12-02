@@ -1,5 +1,8 @@
 """Local-only simulator fixture; no network source downloads or NVIDIA required."""
 import json
+import contextlib
+import io
+import re
 from pathlib import Path
 import shutil
 import ssl
@@ -20,8 +23,10 @@ def main():
         subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
                         '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '18',
                         '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', str(fixture)], check=True)
-        cert, key, fingerprint = pc.certificate(root)
+        cert, key, fingerprint, token = pc.saved_identity(root / "pairing")
         app = pc.Companion(shutil.which('ffmpeg'), shutil.which('ffprobe'), root, software=True)
+        app.token = token
+        app.progressive = True
         api = ThreadingHTTPServer(('127.0.0.1', 47991), pc.Handler)
         api.app = app
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -55,12 +60,27 @@ def main():
             if source != 'https://example.invalid/sample.mp4':
                 raise ValueError('The fixture only serves its generated test clip.')
 
-        def download(source, destination, cancelled):
+        def download(source, destination, cancelled, progress=None):
             validate(source)
             shutil.copyfile(fixture, destination)
 
+        @contextlib.contextmanager
+        def source_request(source, headers):
+            validate(source)
+            match = re.fullmatch(r'bytes=(\d+)-(\d+)', headers.get('Range', ''))
+            start, end = map(int, match.groups())
+            data = fixture.read_bytes()
+            class Response:
+                status = 206
+                body = io.BytesIO(data[start:end + 1])
+                def getheader(self, name, default=None):
+                    return {'Content-Range': f'bytes {start}-{end}/{len(data)}', 'ETag': '"fixture"'}.get(name, default)
+                def read(self, amount): return self.body.read(amount)
+            class Connection: sock = None
+            yield Response(), source, Connection()
+
         control = ThreadingHTTPServer(('127.0.0.1', 47990), Control)
-        with patch.object(pc, 'public_source', side_effect=validate), patch.object(pc, 'download_source', side_effect=download), patch.object(pc.Companion, 'check_space'):
+        with patch.object(pc, 'public_source', side_effect=validate), patch.object(pc, 'source_request', side_effect=source_request), patch.object(pc, 'download_source', side_effect=download), patch.object(pc.Companion, 'check_space'):
             threading.Thread(target=api.serve_forever, daemon=True).start()
             print('Local simulator fixture ready (software transport test only).', flush=True)
             try:

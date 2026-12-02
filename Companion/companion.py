@@ -10,6 +10,9 @@ import html
 import http.client
 import ipaddress
 import json
+import logging
+from logging.handlers import RotatingFileHandler
+import sys
 import math
 import os
 from pathlib import Path
@@ -28,6 +31,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import qrcode
 from qrcode.image.svg import SvgPathFillImage
+from source_cache import SourceCache, RangeNotSupported
 
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
@@ -117,6 +121,93 @@ def continuous_transport_stream(data):
     return bytes(output)
 
 
+LOGGER = logging.getLogger('AnimeCloud')
+
+
+def safe_error(error):
+    text = re.sub(r'(?:https?|animecloud-pc)://\S+', '[private link]', str(error))
+    return re.sub(r'(?i)(?:bearer\s+\S+|(?:token|fingerprint)=\S+)', '[credential]', text).replace('\n', ' ').replace('\r', ' ')[:600]
+
+
+def configure_logging(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    LOGGER.setLevel(logging.DEBUG)
+    for handler in LOGGER.handlers[:]:
+        handler.close()
+        LOGGER.removeHandler(handler)
+    formatter = logging.Formatter('%(asctime)s %(levelname)s %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
+    console = logging.StreamHandler(sys.stdout)
+    console.setLevel(logging.INFO)
+    file = RotatingFileHandler(directory / 'companion.log', maxBytes=1024 ** 2, backupCount=2, encoding='utf-8')
+    for handler in (console, file):
+        handler.setFormatter(formatter)
+        LOGGER.addHandler(handler)
+    LOGGER.propagate = False
+    LOGGER.info('Persistent log: %s', directory / 'companion.log')
+
+
+def log_process_error(label, path):
+    try:
+        with path.open('rb') as report:
+            report.seek(max(0, path.stat().st_size - 4096))
+            detail = report.read(4096).decode('utf-8', errors='replace')
+        LOGGER.error('%s: %s', label, safe_error(detail[-600:]))
+    except OSError:
+        LOGGER.error('%s; no process diagnostic file was available.', label)
+
+
+def saved_identity(directory, reset=False):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    directory.mkdir(parents=True, exist_ok=True)
+    if os.name == 'nt':
+        output = subprocess.check_output(['whoami', '/user', '/fo', 'csv', '/nh'], text=True)
+        sid = re.search(r'S-1-5-[0-9-]+', output).group(0)
+        subprocess.run(['icacls', str(directory), '/inheritance:r', '/grant:r',
+                        f'*{sid}:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F'],
+                       capture_output=True, check=True, timeout=10)
+    else:
+        directory.chmod(0o700)
+    cert, key, token_file = directory / 'cert.pem', directory / 'key.pem', directory / 'token'
+    if reset:
+        for file in (cert, key, token_file): file.unlink(missing_ok=True)
+        LOGGER.warning('Pairing reset requested; phones must pair again.')
+    present = [file.exists() for file in (cert, key, token_file)]
+    if any(present) and not all(present):
+        raise ValueError('Saved pairing is incomplete. Use --reset-pairing to create a new identity.')
+    if not any(present):
+        certificate(directory, valid_days=3650)
+        token_file.write_text(secrets.token_urlsafe(32), encoding='ascii')
+        token_file.chmod(0o600)
+        LOGGER.info('Created persistent pairing identity. Pair the phone once.')
+    token = token_file.read_text(encoding='ascii').strip()
+    if not re.fullmatch('[A-Za-z0-9_-]{32,128}', token):
+        raise ValueError('Saved pairing is invalid. Use --reset-pairing to replace it.')
+    info = x509.load_pem_x509_certificate(cert.read_bytes())
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    return cert, key, info.fingerprint(hashes.SHA256()).hex(), token
+
+
+def connection_addresses(primary):
+    addresses = [("Primary network", primary)]
+    try:
+        if os.name == 'nt':
+            command = '[Console]::OutputEncoding=[Text.UTF8Encoding]::new();Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceAlias,IPAddress | ConvertTo-Json -Compress'
+            rows = json.loads(subprocess.check_output(['powershell', '-NoProfile', '-NonInteractive', '-Command', command], timeout=10, encoding='utf-8'))
+            if isinstance(rows, dict): rows = [rows]
+            addresses += [(row['InterfaceAlias'], row['IPAddress']) for row in rows]
+        else:
+            addresses += [('Network', row[4][0]) for row in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        LOGGER.warning('Could not enumerate extra adapters; primary address remains available.')
+    unique = {}
+    for label, address in addresses:
+        if private_ipv4(address) and not address.startswith('127.'):
+            unique.setdefault(address, label)
+    return [(label, address) for address, label in unique.items()]
+
+
 def write_shader(cache):
     root = Path(__file__).resolve().parents[1] / "ThirdParty/anime4k-metal/Anime4KMetalCore/Resources/glsl"
     (cache / "anime4k.glsl").write_text("\n".join((root / name).read_text() for name in AA_HQ_SHADERS))
@@ -124,10 +215,14 @@ SESSION_TTL = 1800
 EXPORT_LEASE_SECONDS = 30
 
 
-def pairing_page(pairing, destination):
+def pairing_page(pairing, destination, alternatives=()):
     """Keep pairing credentials local; no hosted QR generator or page assets."""
     image = qrcode.make(pairing, image_factory=SvgPathFillImage, border=4)
     svg = image.to_string(encoding='unicode')
+    extra = ''
+    for label, address, link in alternatives:
+        code = qrcode.make(link, image_factory=SvgPathFillImage, border=4).to_string(encoding='unicode')
+        extra += '<details><summary>Connect using ' + html.escape(label + ': ' + address) + '</summary><div class="qr">' + code + '</div><input aria-label="Private pairing link for this address" readonly value="' + html.escape(link, quote=True) + '"></details>'
     destination.write_text('''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer"><title>Pair AnimeCloud Home PC</title>
@@ -143,11 +238,11 @@ Point your phone at this code, then tap <strong>Pair PC</strong>.</p>
 <div class="qr" role="img" aria-label="Private PC pairing QR code">''' + svg + '''</div>
 <p>Using a Windows hotspot? In the phone app, enter the PC hotspot IPv4 address in the optional PC address field. An already paired phone can reconnect at another address without scanning again.
 Keep the companion terminal open and this PC awake while watching.
-This code changes whenever the companion restarts.</p>
+Normal companion restarts keep this pairing valid. Reset pairing only to revoke phone access.</p>
 <label for="pairing">Or copy the private pairing link</label><input id="pairing" readonly value="'''
         + html.escape(pairing, quote=True) + '''">
 <p>Keep this page private. Anyone with the code or link can use this companion.
-Close this page when pairing is complete; Ctrl+C in the terminal stops the companion.</p></main></html>''', encoding='utf-8')
+Close this page when pairing is complete; Ctrl+C in the terminal stops the companion.</p>''' + extra + '</main></html>', encoding='utf-8')
     return destination
 
 
@@ -178,38 +273,73 @@ class SourceConnection(http.client.HTTPSConnection):
             raise
 
 
-def download_source(url, destination, cancelled):
-    started = time.monotonic()
+@contextlib.contextmanager
+def source_request(url, headers):
     for _ in range(6):
         parts, address = public_source(url)
         with contextlib.closing(SourceConnection(parts.hostname, address)) as connection:
-            path = parts.path or '/'
-            if parts.query:
-                path += '?' + parts.query
-            connection.request('GET', path, headers={'Accept-Encoding': 'identity'})
+            path = (parts.path or '/') + ('?' + parts.query if parts.query else '')
+            connection.request('GET', path, headers={'Accept-Encoding': 'identity', 'User-Agent': 'AnimeCloud/1.0 iOS', **headers})
             response = connection.getresponse()
+            LOGGER.debug('Video source HTTP %s.', response.status)
             if response.status in (301, 302, 303, 307, 308):
                 location = response.getheader('Location')
-                if not location:
-                    raise ValueError('The episode source returned an invalid redirect.')
+                if not location: raise ValueError('Video source redirect is missing its destination.')
                 url = urljoin(url, location)
                 continue
-            if response.status != 200:
-                raise ValueError('The PC could not download this episode. Try original playback.')
-            size = 0
-            with destination.open('wb') as output:
-                while block := response.read(256 * 1024):
-                    if cancelled.is_set():
-                        raise ValueError('Session stopped.')
-                    size += len(block)
-                    if size > MAX_SOURCE_BYTES or time.monotonic() - started > 600:
-                        raise ValueError('The source exceeds the prototype download limit (1 GiB / 10 minutes).')
-                    output.write(block)
-            with destination.open('rb') as source:
-                if source.read(8)[4:8] != b'ftyp':
-                    raise ValueError('This source is not a direct MP4. Use original playback for HLS or other formats.')
+            yield response, url, connection
             return
-    raise ValueError('The episode source redirected too many times.')
+    raise ValueError('Video source redirected too many times.')
+
+
+def download_source(url, destination, cancelled, progress=None):
+    """Compatibility fallback for sources without trustworthy byte-range support."""
+    started, last = time.monotonic(), 0
+    with source_request(url, {}) as (response, _, _):
+        if response.status != 200:
+            raise ValueError(f'Video source returned HTTP {response.status}. Retry for a fresh video link.')
+        header = response.getheader('Content-Length')
+        total = int(header) if header else None
+        if total is not None and not 0 < total <= MAX_SOURCE_BYTES:
+            raise ValueError('Source exceeds the 1 GiB limit or is empty.')
+        size = 0
+        LOGGER.info('Source requires a full download before playback; byte ranges are unavailable.')
+        with destination.open('wb') as output:
+            while block := response.read(256 * 1024):
+                if cancelled.is_set(): raise ValueError('Source download stopped.')
+                size += len(block)
+                elapsed = time.monotonic() - started
+                if size > MAX_SOURCE_BYTES or elapsed > 600:
+                    raise ValueError('Source exceeded the 1 GiB / 10 minute download limit.')
+                output.write(block)
+                if progress: progress(size, total)
+                if elapsed - last >= 5:
+                    LOGGER.info('Source download %.1f MiB; %.0fs elapsed.', size / 1024 ** 2, elapsed)
+                    last = elapsed
+        if total is not None and size != total:
+            raise ValueError(f'Video download ended early ({size} of {total} bytes).')
+        with destination.open('rb') as source:
+            if source.read(8)[4:8] != b'ftyp': raise ValueError('Video source is not a direct MP4.')
+
+
+def input_options(source):
+    value = str(source)
+    if value.startswith('http'):
+        if not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}/[0-9a-f]{32}/source\.mp4', value):
+            raise ValueError('Only the companion-owned loopback source is allowed.')
+        return ['-protocol_whitelist', 'http,tcp', '-http_proxy', '', '-rw_timeout', '20000000', '-probesize', '131072', '-analyzeduration', '0', '-f', 'mov', '-i', value]
+    return ['-protocol_whitelist', 'file', '-f', 'mov', '-i', value]
+
+
+def audio_window_command(ffmpeg, source, target, index, seconds, duration):
+    start, end = index * seconds, min(duration, (index + 1) * seconds)
+    command = [ffmpeg, '-nostdin', '-v', 'error', '-y', '-copyts']
+    if start > 0: command += ['-ss', str(max(0, start - 2))]
+    command += input_options(source)
+    # Packet selection retains the original AAC bitstream and global sample timeline.
+    select = f"noise=amount=0:drop='lt(pts*tb,{-1 if index == 0 else start})+gte(pts*tb,{end})'"
+    return command + ['-map', '0:a:0', '-vn', '-sn', '-dn', '-c:a', 'copy', '-bsf:a', select,
+        '-to', str(end), '-output_ts_offset', '1', '-mpegts_copyts', '1', '-muxdelay', '0', '-f', 'mpegts', str(target)]
 
 
 @contextlib.contextmanager
@@ -225,8 +355,8 @@ def keep_awake():
 
 
 def probe(ffprobe, source, resolution=1080):
-    result = subprocess.run([ffprobe, '-v', 'error', '-protocol_whitelist', 'file',
-                             '-f', 'mov', '-show_format', '-show_streams', '-of', 'json', str(source)],
+    result = subprocess.run([ffprobe, '-v', 'error', *input_options(source),
+                             '-show_format', '-show_streams', '-of', 'json'],
                             capture_output=True, timeout=30, check=True)
     info = json.loads(result.stdout)
     videos = [s for s in info['streams'] if s['codec_type'] == 'video']
@@ -248,8 +378,7 @@ def segment_command(ffmpeg, source, output, index, duration, width, height, soft
     command = [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y']
     if not software:
         command += ['-init_hw_device', 'vulkan=gpu:NVIDIA', '-filter_hw_device', 'gpu']
-    command += ['-ss', str(start), '-protocol_whitelist', 'file',
-                '-f', 'mov', '-i', str(source), '-t', f'{duration:.6f}', '-map', '0:v:0']
+    command += ['-ss', str(start), *input_options(source), '-t', f'{duration:.6f}', '-map', '0:v:0']
     if software:
         command += ['-vf', f'scale={width}:{height},setsar=1', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20']
     else:
@@ -290,6 +419,8 @@ class Session:
         self.directory = app.library / cache_id
         self.directory.mkdir(parents=True, exist_ok=True)
         self.source = self.directory / 'source.mp4'
+        self.source_proxy = None
+        self.lazy_audio = False
         # Preserve original uploads, but do not reuse the old independently encoded audio chunks.
         self.stream_directory = self.directory / 'stream-v2'
         self.stream_directory.mkdir(exist_ok=True)
@@ -299,6 +430,9 @@ class Session:
         self.error = None
         self.touched = time.monotonic()
         self.duration = 0
+        self.stage = "Waiting for source"
+        self.download_bytes = 0
+        self.download_total = None
         self.segment_seconds = SEGMENT_SECONDS
         self.process = None
         self.width = self.height = 0
@@ -315,23 +449,53 @@ class Session:
         if self.status != 'awaiting-upload':
             self.worker.start()
 
+    @property
+    def input(self):
+        return self.source if self.source.exists() else self.source_proxy.url
+
+    def download_progress(self, received, total):
+        self.download_bytes, self.download_total = received, total
+
     def prepare(self, source_url):
+        started = time.monotonic()
         try:
             with keep_awake():
-                if not self.source.exists():
-                    self.app.check_space(MAX_SOURCE_BYTES)
-                    temporary = self.source.with_suffix('.partial')
+                if not self.source.exists() and self.app.progressive:
+                    self.stage = 'Opening video for on-demand playback'
                     try:
-                        download_source(source_url, temporary, self.cancelled)
+                        self.source_proxy = SourceCache(source_url, self.directory, self.cancelled,
+                            source_request, LOGGER, self.app.check_space, self.download_progress, MAX_SOURCE_BYTES)
+                        if self.source_proxy.reset_cache:
+                            shutil.rmtree(self.stream_directory, ignore_errors=True)
+                            self.stream_directory.mkdir()
+                    except RangeNotSupported as error:
+                        LOGGER.warning('%s', error)
+                if not self.source.exists() and self.source_proxy is None:
+                    self.stage = 'Downloading video directly on PC'
+                    self.app.check_space(MAX_SOURCE_BYTES)
+                    temporary = self.directory / ('source-' + secrets.token_hex(8) + '.partial')
+                    try:
+                        download_source(source_url, temporary, self.cancelled, progress=self.download_progress)
+                        if self.cancelled.is_set(): raise ValueError('Session stopped.')
+                        self.stage = 'Checking downloaded video'
                         probe(self.app.ffprobe, temporary, self.resolution)
+                        if self.cancelled.is_set(): raise ValueError('Session stopped.')
                         temporary.replace(self.source)
                     finally:
                         temporary.unlink(missing_ok=True)
-                self.duration, self.width, self.height = probe(self.app.ffprobe, self.source, self.resolution)
+                elif self.source.exists():
+                    LOGGER.info('[%s] Reusing saved PC source.', self.id[:8])
+                self.stage = 'Reading video information'
+                self.duration, self.width, self.height = probe(self.app.ffprobe, self.input, self.resolution)
+                self.stage = 'Preparing continuous audio'
+                LOGGER.info('[%s] Preparing audio; duration %.1fs.', self.id[:8], self.duration)
                 self.prepare_stream()
+                self.stage = 'Ready'
                 self.status = 'ready'
+                LOGGER.info('[%s] Ready for playback in %.1fs.', self.id[:8], time.monotonic() - started)
         except Exception as error:
-            self.error = str(error) if isinstance(error, ValueError) else 'The PC could not prepare this source. Check the source and FFmpeg installation.'
+            self.error = str(error) if isinstance(error, ValueError) else f'PC {self.stage.lower()} failed ({type(error).__name__}). See companion.log.'
+            LOGGER.error('[%s] %s failed: %s: %s', self.id[:8], self.stage, type(error).__name__, safe_error(error))
             self.status = 'failed'
 
     def playlist(self):
@@ -358,6 +522,7 @@ class Session:
         target = self.stream_directory / f'{index}.ts'
         # Completed files are atomic and immutable; a cache hit must not queue behind GPU work.
         if target.exists():
+            LOGGER.debug('[%s] Cached section %s.', self.id[:8], index)
             return self.read_segment(target)
         with self.lock, self.app.render_lock, keep_awake():
             if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
@@ -367,10 +532,12 @@ class Session:
                 self.app.check_space(64 * 1024 ** 2)
                 if sum(p.stat().st_size for p in self.directory.rglob('*') if p.is_file()) > MAX_CACHE_BYTES:
                     raise ValueError('This episode exceeds the 8 GiB PC storage limit.')
+                render_started = time.monotonic()
+                LOGGER.info('[%s] Rendering section %s at %.1fs (%sp).', self.id[:8], index, index * self.segment_seconds, self.resolution)
                 temporary = target.with_suffix('.partial')
                 length = min(self.segment_seconds, self.duration - index * self.segment_seconds)
                 video = self.stream_directory / 'video.partial'
-                command = segment_command(self.app.ffmpeg, self.source, video, index, length,
+                command = segment_command(self.app.ffmpeg, self.input, video, index, length,
                                           self.width, self.height, self.app.software, index * self.segment_seconds)
                 try:
                     diagnostics = self.app.cache / "render-error.log"
@@ -396,6 +563,37 @@ class Session:
                     if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
                         raise ValueError('Session stopped.')
                     audio = self.stream_directory / 'audio' / f'{index}.ts'
+                    if self.lazy_audio:
+                        audio_folder = self.stream_directory / 'audio-windows'
+                        audio_folder.mkdir(exist_ok=True)
+                        audio = audio_folder / f'{index}.ts'
+                        if not audio.exists():
+                            audio_temp = audio.with_suffix('.partial')
+                            audio_command = audio_window_command(self.app.ffmpeg, self.input, audio_temp, index,
+                                self.segment_seconds, self.duration)
+                            audio_log = self.app.cache / 'audio-window-error.log'
+                            try:
+                                with audio_log.open('wb') as errors:
+                                    audio_process = subprocess.Popen(audio_command, stdout=subprocess.DEVNULL, stderr=errors)
+                                self.process = audio_process
+                                if exporting: self.export_process = audio_process
+                                try:
+                                    if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
+                                        audio_process.terminate()
+                                    audio_process.wait(timeout=60)
+                                    if audio_process.returncode:
+                                        log_process_error('On-demand audio failed', audio_log)
+                                        raise subprocess.CalledProcessError(audio_process.returncode, audio_command)
+                                finally:
+                                    if audio_process.poll() is None:
+                                        audio_process.kill()
+                                        audio_process.wait()
+                                    self.process = None
+                                    if exporting: self.export_process = None
+                                if self.cancelled.is_set(): raise ValueError('Session stopped.')
+                                audio_temp.replace(audio)
+                            finally:
+                                audio_temp.unlink(missing_ok=True)
                     if audio.exists():
                         command = [self.app.ffmpeg, '-nostdin', '-v', 'error', '-y', '-copyts',
                                    '-protocol_whitelist', 'file', '-f', 'mpegts', '-i', str(video),
@@ -405,17 +603,20 @@ class Session:
                     else:
                         video.replace(temporary)
                     temporary.replace(target)
+                    LOGGER.info('[%s] Section %s ready in %.2fs.', self.id[:8], index, time.monotonic() - render_started)
                 except (subprocess.SubprocessError, OSError):
                     temporary.unlink(missing_ok=True)
-                    print(f'Stream section {index} failed. FFmpeg diagnostics: {self.app.cache / "render-error.log"}', flush=True)
+                    log_process_error(f'[{self.id[:8]}] Section {index} failed', self.app.cache / 'render-error.log')
+                    if self.source_proxy is not None and self.source_proxy.last_error:
+                        raise ValueError(self.source_proxy.last_error) from None
                     raise ValueError('Enhancement failed. Check NVIDIA drivers, NVENC, Vulkan and FFmpeg libplacebo support.') from None
                 finally:
                     video.unlink(missing_ok=True)
             return self.read_segment(target)
 
     def prepare_stream(self):
-        info = subprocess.run([self.app.ffprobe, '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
-                               '-show_streams', '-of', 'json', str(self.source)],
+        info = subprocess.run([self.app.ffprobe, '-v', 'error', *input_options(self.input),
+                               '-show_streams', '-of', 'json'],
                               capture_output=True, check=True, timeout=30)
         streams = json.loads(info.stdout)['streams']
         video = next(stream for stream in streams if stream['codec_type'] == 'video')
@@ -434,13 +635,9 @@ class Session:
         audio = self.stream_directory / 'audio'
         if (audio / 'index.m3u8').exists():
             return
-        self.app.check_space(math.ceil(self.duration * 32000) + 1024 ** 2)
         audio_stream = next((stream for stream in streams if stream['codec_type'] == 'audio'), None)
         if audio_stream is None:
             return
-        partial = self.stream_directory / 'audio.partial'
-        shutil.rmtree(partial, ignore_errors=True)
-        partial.mkdir()
         # Preserve compatible AAC packets instead of encoding the whole episode before playback.
         try:
             copy_audio = (audio_stream.get('codec_name') == 'aac' and audio_stream.get('profile') == 'LC'
@@ -450,21 +647,33 @@ class Session:
                           and abs(float(audio_stream.get('duration', 0)) - self.duration) < .1)
         except (ValueError, TypeError):
             copy_audio = False
-        command = [self.app.ffmpeg, '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file',
-                   '-f', 'mov', '-i', str(self.source), '-map', '0:a:0', '-vn', '-sn', '-dn']
+        if copy_audio and self.source_proxy is not None:
+            self.lazy_audio = True
+            LOGGER.info('[%s] AAC will be copied on demand; no whole-episode audio wait.', self.id[:8])
+            return
+        self.app.check_space(math.ceil(self.duration * 32000) + 1024 ** 2)
+        partial = self.stream_directory / 'audio.partial'
+        shutil.rmtree(partial, ignore_errors=True)
+        partial.mkdir()
+        command = [self.app.ffmpeg, '-nostdin', '-v', 'error', '-y', *input_options(self.input),
+                   '-map', '0:a:0', '-vn', '-sn', '-dn']
         command += (['-c:a', 'copy'] if copy_audio else
                     ['-af', 'aresample=48000:async=1:first_pts=0,apad', '-c:a', 'aac', '-b:a', '192k', '-ac', '2'])
         command += ['-t', str(self.duration), '-output_ts_offset', '1', '-f', 'hls',
                    '-hls_time', str(self.segment_seconds), '-hls_list_size', '0', '-hls_playlist_type', 'vod',
                    '-hls_segment_options', 'mpegts_copyts=1:mpegts_flags=+resend_headers',
                    '-hls_segment_filename', str(partial / '%d.ts'), str(partial / 'index.m3u8')]
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        diagnostics = self.app.cache / 'audio-error.log'
+        with diagnostics.open('wb') as errors:
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors)
         self.process = process
         try:
             if self.cancelled.is_set():
                 process.terminate()
             process.wait(timeout=300)
             if process.returncode or self.cancelled.is_set():
+                if process.returncode and not self.cancelled.is_set():
+                    log_process_error(f'[{self.id[:8]}] Audio preparation failed', diagnostics)
                 raise ValueError('Could not prepare continuous audio. Try original playback.')
             partial.replace(audio)
         finally:
@@ -576,11 +785,11 @@ class Session:
                 manifest.write_text(''.join(f"file 'stream-v2/{index}.ts'\nduration {min(self.segment_seconds, self.duration - index * self.segment_seconds):.6f}\n" for index in range(count)))
                 command = [self.app.ffmpeg, '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file',
                            '-f', 'concat', '-safe', '1', '-i', str(manifest),
-                           '-protocol_whitelist', 'file', '-f', 'mov', '-i', str(self.source),
+                           *input_options(self.input),
                            '-map', '0:v:0', '-map', '1:a:0?', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
                            '-t', str(self.duration), '-movflags', '+faststart', '-f', 'mp4', str(temporary)]
             else:
-                command = export_command(self.app.ffmpeg, self.source, temporary, self.duration,
+                command = export_command(self.app.ffmpeg, self.input, temporary, self.duration,
                                          self.width, self.height, self.app.software, progress)
             with self.app.render_lock, keep_awake():
                 if self.export_cancelled.is_set() or self.cancelled.is_set():
@@ -660,6 +869,7 @@ class Session:
             self.export_done.set()
 
     def stop(self):
+        LOGGER.info('[%s] Session closed; stopping its work.', self.id[:8])
         self.cancelled.set()
         self.cancel_export()
         process = self.process
@@ -668,6 +878,8 @@ class Session:
                 process.terminate()
             except OSError:
                 pass
+        if self.source_proxy is not None:
+            self.source_proxy.close()
         if self.worker.is_alive():
             self.worker.join(timeout=25)
         if self.export_worker and self.export_worker.is_alive():
@@ -680,6 +892,7 @@ class Companion:
         self.ffmpeg, self.ffprobe, self.cache, self.software = ffmpeg, ffprobe, cache, software
         self.library = (library or cache / 'library').expanduser().resolve()
         self.library.mkdir(parents=True, exist_ok=True)
+        self.progressive = not software
         self.render_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
         self.session = None
@@ -724,7 +937,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         app = self.server.app
         if self.path == '/v1/status':
-            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True})
+            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True})
             return
         match = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)(?:/(index\.m3u8|\d+\.ts|enhanced\.mp4))?', self.path)
         with app.lock:
@@ -737,7 +950,8 @@ class Handler(BaseHTTPRequestHandler):
             if match[2] is None:
                 session.export_touched = time.monotonic()
                 self.reply(200, {'id': session.id, 'status': session.status, 'error': session.error, 'duration': session.duration, 'exportStatus': session.export_status,
-                                 'exportProgress': session.export_progress, 'exportError': session.export_error})
+                                 'exportProgress': session.export_progress, 'exportError': session.export_error, 'stage': session.stage,
+                                 'downloadBytes': session.download_bytes, 'downloadTotal': session.download_total})
             elif session.status != 'ready':
                 self.reply(409, {'error': session.error or 'Episode is still preparing.'})
             elif match[2] == 'enhanced.mp4':
@@ -811,6 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
                     raise ValueError('Upload requires a SHA-256 checksum.')
             elif source != 'cached':
+                LOGGER.info('Checking a new video link before preparation.')
                 public_source(source)
             elif not episode:
                 raise ValueError('A cached episode needs its ID.')
@@ -833,8 +1048,9 @@ class Handler(BaseHTTPRequestHandler):
                 session = Session(self.server.app, source, episode, resolution, digest, playback)
                 self.server.app.session = session
             self.reply(201, {'id': session.id, 'status': session.status})
-        except (ValueError, KeyError, TypeError, OSError):
-            self.reply(400, {'error': 'Use a public HTTPS MP4 or a verified MP4 upload (up to 1 GiB), and 1080p or 4K output.'})
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            LOGGER.warning('Session request rejected: %s: %s', type(error).__name__, safe_error(error))
+            self.reply(400, {'error': str(error) if isinstance(error, ValueError) else 'Could not check the video source. See the PC companion log.'})
 
     def do_PUT(self):
         if not self.authorized():
@@ -868,7 +1084,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {'stopped': True})
 
 
-def certificate(directory):
+def certificate(directory, valid_days=7):
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -878,7 +1094,7 @@ def certificate(directory):
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'AnimeCloud Home PC')])
     cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(now - dt.timedelta(minutes=5))
-            .not_valid_after(now + dt.timedelta(days=7)).sign(key, hashes.SHA256()))
+            .not_valid_after(now + dt.timedelta(days=valid_days)).sign(key, hashes.SHA256()))
     key_path, cert_path = directory / 'key.pem', directory / 'cert.pem'
     key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     key_path.chmod(0o600)
@@ -912,6 +1128,9 @@ def hardware_check(ffmpeg, cache):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--library', type=Path, default=Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'AnimeCloud' / 'library')
     parser.add_argument('--host', help='Restrict the listener to this private IPv4 address; default accepts LAN and hotspot peers')
@@ -919,7 +1138,9 @@ def main():
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--ffprobe', default='ffprobe')
     parser.add_argument('--software-test', action='store_true', help='Transport test only: CPU scaling, no Anime4K/NVIDIA enhancement')
+    parser.add_argument('--reset-pairing', action='store_true', help='Revoke saved phone access and create a new pairing')
     args = parser.parse_args()
+    configure_logging(args.library.parent / 'logs')
     bind_host = args.host or '0.0.0.0'
     if not args.host:
         try:
@@ -946,9 +1167,10 @@ def main():
                 hardware_check(args.ffmpeg, cache)
             except ValueError as error:
                 parser.error(str(error))
-        cert_path, key_path, fingerprint = certificate(cache)
         app = Companion(args.ffmpeg, args.ffprobe, cache, args.software_test, args.library)
         server = ThreadingHTTPServer((bind_host, args.port), Handler)
+        cert_path, key_path, fingerprint, token = saved_identity(args.library.parent / "pairing", args.reset_pairing)
+        app.token = token
         server.app = app
         server.timeout = 1
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -958,18 +1180,32 @@ def main():
         pairing = 'animecloud-pc://pair?' + urlencode(dict(host=args.host, port=args.port, fingerprint=fingerprint, token=app.token))
         print('\nAnimeCloud Home PC — experimental ' + ('SOFTWARE TRANSPORT TEST' if args.software_test else 'NVIDIA + Anime4K A+A HQ'))
         print(f'Persistent PC library: {app.library} (20 GiB limit)')
-        print('Keep this window open. Pairing changes after every restart.\n')
+        print('Keep this window open. Pairing is saved across normal restarts.\n')
         print('On iPhone: You → Home PC enhancement → paste this private pairing link:\n')
         print(pairing + '\n', flush=True)
-        print('Do not share the link. Anyone holding it can use this companion. Ctrl+C stops it.\n', flush=True)
-        page = pairing_page(pairing, cache / 'pairing.html')
+        print('Do not share the pairing link. Ctrl+C stops the companion. Press I to refresh PC addresses.', flush=True)
+        page = cache / 'pairing.html'
+        def refresh_addresses():
+            alternatives = []
+            for label, address in connection_addresses(args.host):
+                LOGGER.info('PC address — %s: %s (port %s)', label, address, args.port)
+                if address != args.host and bind_host == '0.0.0.0':
+                    link = 'animecloud-pc://pair?' + urlencode(dict(host=address, port=args.port, fingerprint=fingerprint, token=app.token))
+                    alternatives.append((label, address, link))
+            pairing_page(pairing, page, alternatives)
+        refresh_addresses()
         print(f'Private QR pairing page: {page}\n', flush=True)
         try:
             webbrowser.open(page.as_uri())
         except webbrowser.Error:
             print('Open the private QR pairing page above in your browser, or paste the link into the app.')
+        if os.name == 'nt':
+            import msvcrt
         try:
             while True:
+                if os.name == 'nt' and sys.stdin.isatty() and msvcrt.kbhit() and msvcrt.getwch().lower() == 'i':
+                    refresh_addresses()
+                    LOGGER.info('Addresses refreshed. Refresh the PC pairing page to see its address-specific QR codes.')
                 server.handle_request()
                 with app.lock:
                     expired = app.session if app.session and app.session.export_status != 'rendering' and time.monotonic() - app.session.touched > SESSION_TTL else None
@@ -986,4 +1222,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception as error:
+        LOGGER.error('Companion stopped: %s: %s', type(error).__name__, safe_error(error))
+        raise

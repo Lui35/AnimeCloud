@@ -27,12 +27,102 @@ class CompanionTests(unittest.TestCase):
             self.assertIn(pairing.replace('&', '&amp;'), page)
             self.assertNotIn('<script', page)
             self.assertNotIn('src="http', page)
+            hotspot = pairing.replace('192.168.1.2', '192.168.137.1')
+            page = pc.pairing_page(pairing, Path(temporary) / 'hotspot.html', [('Wi-Fi hotspot', '192.168.137.1', hotspot)]).read_text()
+            self.assertIn('Wi-Fi hotspot: 192.168.137.1', page)
+            self.assertIn(hotspot.replace('&', '&amp;'), page)
 
     def test_private_networks_include_hotspot_and_exclude_public_peers(self):
         for address in ('127.0.0.1', '10.0.0.2', '172.16.1.1', '192.168.100.104', '192.168.137.2'):
             self.assertTrue(pc.private_ipv4(address))
         for address in ('8.8.8.8', '0.0.0.0', '169.254.1.2', '::1', 'example.org'):
             self.assertFalse(pc.private_ipv4(address))
+
+    def test_pairing_identity_survives_restarts_and_reset_revokes_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'pairing'
+            first = pc.saved_identity(root)
+            original_key = first[1].read_bytes()
+            second = pc.saved_identity(root)
+            self.assertEqual(first[2:], second[2:])
+            self.assertEqual(second[1].read_bytes(), original_key)
+            reset = pc.saved_identity(root, reset=True)
+            self.assertNotEqual(first[2], reset[2])
+            self.assertNotEqual(first[3], reset[3])
+
+    def test_log_redacts_links_and_credentials_and_persists(self):
+        import io
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch('sys.stdout', new=io.StringIO()) as console:
+                pc.configure_logging(root)
+                pc.LOGGER.error('%s', pc.safe_error(ValueError('https://example.org/private.mp4?token=secret bearer abcdef')))
+                for handler in pc.LOGGER.handlers:
+                    handler.flush()
+                logged = (root / 'companion.log').read_text()
+                self.assertIn('[private link]', logged)
+                self.assertIn('[credential]', console.getvalue())
+                self.assertNotIn('secret', logged)
+                self.assertNotIn('abcdef', logged)
+                for handler in pc.LOGGER.handlers[:]:
+                    handler.close()
+                    pc.LOGGER.removeHandler(handler)
+
+    def test_source_cache_fetches_only_requested_ranges_and_reuses_them(self):
+        import io
+        from types import SimpleNamespace
+        payload = b'\0\0\0\x18ftyp' + b'x' * (9 * 1024 ** 2)
+        requests = []
+        class Response:
+            status = 206
+            def __init__(self, start, end):
+                self.body = io.BytesIO(payload[start:end + 1])
+                self.headers = {'Content-Range': f'bytes {start}-{end}/{len(payload)}', 'ETag': '"fixed"'}
+            def getheader(self, name, default=None): return self.headers.get(name, default)
+            def read(self, amount): return self.body.read(amount)
+        @contextlib.contextmanager
+        def request(url, headers):
+            start, end = map(int, headers['Range'][6:].split('-'))
+            requests.append((start, end))
+            yield Response(start, end), url, SimpleNamespace(sock=None)
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            stopped = threading.Event()
+            cache = pc.SourceCache('https://example.org/source.mp4', folder, stopped, request, pc.LOGGER, lambda n: None)
+            try:
+                self.assertEqual(cache.block(0), payload[:cache.block_size])
+                self.assertLess(sum(end - start + 1 for start, end in requests), len(payload))
+                self.assertFalse((folder / 'source.mp4').exists())
+                from urllib.request import Request, urlopen
+                end = 4 * cache.block_size - 1
+                with urlopen(Request(cache.url, headers={'Range': f'bytes=0-{end}'}), timeout=10) as response:
+                    self.assertEqual(response.status, 206)
+                    self.assertEqual(response.read(), payload[:end + 1])
+                self.assertLess(sum(b - a + 1 for a, b in requests), len(payload))
+            finally: cache.close()
+            previous = len(requests)
+            cache = pc.SourceCache('https://example.org/source.mp4', folder, stopped, request, pc.LOGGER, lambda n: None)
+            try:
+                self.assertEqual(cache.block(0), payload[:cache.block_size])
+                self.assertEqual(len(requests), previous + 1)  # Only the source validation header was fetched again.
+                for index in range(cache.count): cache.block(index)
+                self.assertEqual((folder / 'source.mp4').read_bytes(), payload)
+                stopped.set()
+                with self.assertRaisesRegex(ValueError, 'stopped'): cache.block(0)
+            finally: cache.close()
+
+    def test_truncated_nonrange_downloads_fail(self):
+        import io
+        class Response:
+            status = 200
+            def __init__(self): self.body = io.BytesIO(b'\0\0\0\x18ftyp' + b'x' * 1024)
+            def getheader(self, name): return '9000' if name == 'Content-Length' else None
+            def read(self, amount): return self.body.read(amount)
+        @contextlib.contextmanager
+        def request(*args): yield Response(), 'https://example.org/source.mp4', None
+        with tempfile.TemporaryDirectory() as temporary, patch.object(pc, 'source_request', request):
+            with self.assertRaisesRegex(ValueError, 'ended early'):
+                pc.download_source('https://example.org/source.mp4', Path(temporary) / 'source.mp4', threading.Event())
 
     def test_source_policy_and_dns_pinning(self):
         for source in ('file:///etc/passwd', 'http://example.org/video.mp4',
@@ -56,6 +146,10 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(command[command.index('-protocol_whitelist') + 1], 'file')
         self.assertIn('custom_shader_path=anime4k.glsl', command[command.index('-vf') + 1])
         self.assertIn(str(Path('/tmp/a file.mp4')), command)
+        proxy = 'http://127.0.0.1:47999/' + 'a' * 32 + '/source.mp4'
+        self.assertIn('http,tcp', pc.input_options(proxy))
+        for invalid in ('https://example.org/video.mp4', 'http://169.254.169.254/source.mp4', 'http://127.0.0.1:47999/other.mp4'):
+            with self.assertRaises(ValueError): pc.input_options(invalid)
 
     def test_full_aahq_chain_is_packaged_in_official_order(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -77,12 +171,31 @@ class CompanionTests(unittest.TestCase):
                             '-preset', 'ultrafast', '-c:a', 'aac', str(source)], capture_output=True, check=True)
             app = pc.Companion('ffmpeg', 'ffprobe', root, software=True)
             with patch.object(app, 'check_space'), patch.object(pc, 'download_source',
-                    side_effect=lambda url, path, cancelled: shutil.copyfile(source, path)):
+                    side_effect=lambda url, path, cancelled, progress=None: shutil.copyfile(source, path)):
                 session = pc.Session(app, 'https://example.org/continuous.mp4')
                 session.worker.join(timeout=30)
                 self.assertEqual(session.status, 'ready', session.error)
                 self.assertAlmostEqual(session.segment_seconds, 6.006)
                 session.width, session.height = 160, 90
+                # Independently sliced AAC must retain the continuous stream's exact frame sequence.
+                window_packets = []
+                for index in range(3):
+                    target = root / f'window-{index}.ts'
+                    subprocess.run(pc.audio_window_command('ffmpeg', session.source, target, index,
+                        session.segment_seconds, session.duration), capture_output=True, check=True)
+                    result = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'a', '-show_packets',
+                        '-show_data_hash', 'sha256', '-show_entries', 'packet=pts_time,duration_time,data_hash', '-of', 'json', str(target)], capture_output=True, check=True)
+                    window_packets.extend(json.loads(result.stdout)['packets'])
+                reference_packets = []
+                for audio_file in sorted((session.stream_directory / 'audio').glob('*.ts'), key=lambda p: int(p.stem)):
+                    result = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'a', '-show_packets',
+                        '-show_data_hash', 'sha256', '-show_entries', 'packet=pts_time,duration_time,data_hash', '-of', 'json',
+                        str(audio_file)], capture_output=True, check=True)
+                    reference_packets.extend(json.loads(result.stdout)['packets'])
+                self.assertEqual([p['data_hash'] for p in window_packets], [p['data_hash'] for p in reference_packets[:len(window_packets)]])
+                self.assertLessEqual(len(reference_packets) - len(window_packets), 1)
+                for actual, expected in zip(window_packets, reference_packets):
+                    self.assertAlmostEqual(float(actual['pts_time']), float(expected['pts_time']), delta=2/90000)
                 # Simulate an old library: the source is reusable, obsolete stream chunks are not.
                 (session.directory / '0.ts').write_bytes(b'old broken audio')
                 for index in (2, 0, 1):
@@ -175,7 +288,7 @@ class CompanionTests(unittest.TestCase):
                     response = connection.getresponse()
                     return response.status, response.read()
 
-            def download(_url, destination, cancelled):
+            def download(_url, destination, cancelled, progress=None):
                 shutil.copyfile(fixture, destination)
 
             try:

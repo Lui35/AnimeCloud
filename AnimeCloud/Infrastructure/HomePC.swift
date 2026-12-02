@@ -158,13 +158,26 @@ struct HomePCResponse: Decodable {
     var version: Int?
     var apiVersion: Int?
     var cancellableExports: Bool?
+    var stage: String?
+    var downloadBytes: Int?
+    var downloadTotal: Int?
     var isolatedPlayback: Bool?
+    var persistentPairing: Bool?
     var duration: Double?
     var exportStatus: String?
     var exportProgress: Double?
     var exportError: String?
     var status: String?
     var error: String?
+    var preparationMessage: String {
+        let title = stage ?? "Preparing video on your PC"
+        guard title.hasPrefix("Downloading"), let bytes = downloadBytes else { return title + "…" }
+        if let total = downloadTotal, total > 0 {
+            return "\(title)… \(min(100, Int(Double(bytes) / Double(total) * 100)))% · \(bytes / 1_048_576)/\(total / 1_048_576) MiB"
+        }
+        return "\(title)… \(bytes / 1_048_576) MiB"
+    }
+
 }
 
 @MainActor
@@ -360,12 +373,13 @@ final class HomePCPlayback {
         return playback
     }
 
-    func prepare() async throws -> URL {
+    func prepare(onProgress: (@MainActor (String) -> Void)? = nil) async throws -> URL {
         for _ in 0..<330 {
             try Task.checkCancellation()
             guard !stopped else { throw CancellationError() }
             let status = try await client.json("/v1/sessions/\(id)")
             if status.status == "failed" { throw HomePCError.message(status.error ?? "PC preparation failed.") }
+            await onProgress?(status.preparationMessage)
             if status.status == "ready" {
                 let bridge = HomePCMediaBridge(client: client, sessionID: id)
                 self.bridge = bridge
@@ -431,7 +445,7 @@ struct HomePCSetupView: View {
                 } header: {
                     Text("Connect your PC")
                 } footer: {
-                    Text("Run Start-Companion.cmd on Windows, then scan its QR code or paste its pairing link here. For a Windows hotspot, enter its PC IPv4 address above. Once paired, use Reconnect at this address to change networks without another QR scan. Pair again whenever the companion restarts. Keep the code and link private.")
+                    Text("Run Start-Companion.cmd on Windows, then scan its QR code or paste its pairing link here. For a Windows hotspot, enter its PC IPv4 address above. Once paired, use Reconnect at this address to change networks without another QR scan. Pairing stays valid across normal companion restarts. Use a new QR only after resetting pairing or moving to a different PC. Keep the code and link private.")
                 }
                 if let pairing = settings.pairing {
                     Section {
@@ -529,6 +543,9 @@ struct HomePCSetupView: View {
                 message = response.mode == "software-test"
                     ? "Connected in software test mode. Anime4K and NVIDIA enhancement are disabled on the PC."
                     : "Connected to \(response.name ?? "Home PC"). Anime4K A+A HQ is ready."
+                if response.persistentPairing != true {
+                    message = (message ?? "Connected.") + " Update the Windows companion to keep pairing across restarts."
+                }
             } catch is CancellationError { }
             catch { show(error) }
         }
