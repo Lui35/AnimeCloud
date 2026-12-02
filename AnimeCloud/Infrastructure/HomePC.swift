@@ -46,6 +46,10 @@ struct HomePCPairing: Codable, Equatable {
         self.fingerprint = fingerprint
         self.token = token
     }
+    func atAddress(_ address: String) throws -> HomePCPairing {
+        try HomePCPairing(link: "animecloud-pc://pair?host=\(address)&port=\(port)&fingerprint=\(fingerprint)&token=\(token)")
+    }
+
 }
 
 private final class HomePCTrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
@@ -392,6 +396,7 @@ struct HomePCSetupView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var settings = HomePCSettings.shared
     @State private var link = ""
+    @State private var address = ""
     @State private var message: String?
     @State private var isError = false
     @State private var isChecking = false
@@ -412,6 +417,10 @@ struct HomePCSetupView: View {
                     }.disabled(isChecking)
                     SecureField("Private pairing link", text: $link)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField("PC IPv4 address (optional)", text: $address)
+                        .keyboardType(.numbersAndPunctuation)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .disabled(isChecking)
                     Button(settings.pairing == nil ? "Pair PC" : "Replace pairing") { checkConnection(replace: true) }
                         .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isChecking)
                     if isChecking { ProgressView("Checking encrypted connection…") }
@@ -422,7 +431,7 @@ struct HomePCSetupView: View {
                 } header: {
                     Text("Connect your PC")
                 } footer: {
-                    Text("Run Start-Companion.cmd on Windows, then scan its QR code or paste its pairing link here. Pair again whenever the companion restarts. Keep the code and link private.")
+                    Text("Run Start-Companion.cmd on Windows, then scan its QR code or paste its pairing link here. For a Windows hotspot, enter its PC IPv4 address above. Once paired, use Reconnect at this address to change networks without another QR scan. Pair again whenever the companion restarts. Keep the code and link private.")
                 }
                 if let pairing = settings.pairing {
                     Section {
@@ -433,7 +442,7 @@ struct HomePCSetupView: View {
                             Text("1080p").tag("1080")
                             Text("4K · more processing and Wi-Fi bandwidth").tag("2160")
                         }
-                        Button("Test connection") { checkConnection(replace: false) }.disabled(isChecking)
+                        Button(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Test connection" : "Reconnect at this address") { checkConnection(replace: false) }.disabled(isChecking)
                         Button("Forget PC", role: .destructive) {
                             do { try settings.forget(); message = nil } catch { show(error) }
                         }.disabled(isChecking)
@@ -502,16 +511,20 @@ struct HomePCSetupView: View {
         checkingTask = Task { @MainActor in
             defer { isChecking = false }
             do {
-                let pairing: HomePCPairing
-                if replace { pairing = try HomePCPairing(link: link) }
-                else if let saved = settings.pairing { pairing = saved }
+                let base: HomePCPairing
+                if replace { base = try HomePCPairing(link: link) }
+                else if let saved = settings.pairing { base = saved }
                 else { return }
+                let enteredAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+                let pairing = enteredAddress.isEmpty ? base : try base.atAddress(enteredAddress)
                 let response = try await HomePCClient(pairing: pairing).json("/v1/status")
                 try Task.checkCancellation()
                 guard response.version == 1, response.apiVersion == 2, ["nvidia-anime4k", "software-test"].contains(response.mode ?? "") else {
                     throw HomePCError.message("This companion version is incompatible. Update the Windows companion.")
                 }
-                if replace { try settings.pair(pairing); link = "" }
+                if replace || pairing != settings.pairing { try settings.pair(pairing) }
+                if replace { link = "" }
+                address = ""
                 isError = false
                 message = response.mode == "software-test"
                     ? "Connected in software test mode. Anime4K and NVIDIA enhancement are disabled on the PC."

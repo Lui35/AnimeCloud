@@ -29,6 +29,8 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import qrcode
 from qrcode.image.svg import SvgPathFillImage
 
+PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
 SEGMENT_SECONDS = 6
 MAX_SOURCE_BYTES = 1024 ** 3
 MAX_CACHE_BYTES = 8 * 1024 ** 3
@@ -42,6 +44,77 @@ AA_HQ_SHADERS = (
     "Upscale/Anime4K_AutoDownscalePre_x4.glsl",
     "Upscale/Anime4K_Upscale_CNN_x2_M.glsl",
 )
+
+
+def private_ipv4(value):
+    try:
+        address = ipaddress.ip_address(value)
+        return address.version == 4 and any(address in network for network in PRIVATE_NETWORKS)
+    except ValueError:
+        return False
+
+
+def continuous_transport_stream(data):
+    """Wrap PID counters using whole PSI repeats and lossless adaptation stuffing."""
+    if not data or len(data) % 188:
+        raise ValueError('Invalid stream packet size.')
+    counts, candidates = {}, {}
+    for offset in range(0, len(data), 188):
+        if data[offset] != 0x47:
+            raise ValueError('Invalid stream packet sync.')
+        pid = ((data[offset + 1] & 31) << 8) | data[offset + 2]
+        control = (data[offset + 3] >> 4) & 3
+        if control == 0:
+            raise ValueError('Invalid stream packet header.')
+        start = 4 + (1 + data[offset + 4] if control & 2 else 0)
+        if start > 188 or (control & 1 and start == 188):
+            raise ValueError('Invalid stream adaptation field.')
+        if control & 1 and pid != 8191:
+            counts[pid] = counts.get(pid, 0) + 1
+            length = 188 - start
+            if length > candidates.get(pid, (0, 0))[1]:
+                candidates[pid] = (offset, length)
+    padding = {candidates[pid][0]: (-count) % 16 for pid, count in counts.items() if count % 16}
+    counters, output = {}, bytearray()
+    for offset in range(0, len(data), 188):
+        packet = bytearray(data[offset:offset + 188])
+        pid = ((packet[1] & 31) << 8) | packet[2]
+        control = (packet[3] >> 4) & 3
+        if pid == 8191:
+            output.extend(packet)
+            continue
+        extra = padding.get(offset, 0)
+        packets = [packet]
+        if extra and pid in (0, 17, 4096):
+            # FFmpeg's PAT, SDT and PMT fit one packet; repeat whole tables, never orphan stuffing.
+            packets = [bytearray(packet) for _ in range(extra + 1)]
+        elif extra:
+            start = 4 + (1 + packet[4] if control & 2 else 0)
+            payload = packet[start:]
+            if len(payload) < extra + 1:
+                raise ValueError('Stream packet payload is too short.')
+            # Retain the complete PES/PSI header in the first packet when possible.
+            first = min(64, len(payload) - extra)
+            sizes = [first] + [(len(payload) - first) // extra + (i < (len(payload) - first) % extra) for i in range(extra)]
+            packets, position = [], 0
+            for index, size in enumerate(sizes):
+                header = bytearray(packet[:4])
+                if index:
+                    header[1] &= ~0x40  # Only the original packet starts a PES/PSI unit.
+                header[3] = (header[3] & 0xcf) | 0x30
+                adaptation = packet[5:start] if index == 0 and control & 2 and packet[4] else b'\0'
+                length = 183 - size
+                packets.append(header + bytes([length]) + adaptation + b'\xff' * (length - len(adaptation)) + payload[position:position + size])
+                position += size
+        for part in packets:
+            counter = counters.get(pid, 0)
+            if (part[3] >> 4) & 1:
+                part[3] = (part[3] & 0xf0) | counter
+                counters[pid] = (counter + 1) & 15
+            else:
+                part[3] = (part[3] & 0xf0) | ((counter - 1) & 15)
+            output.extend(part)
+    return bytes(output)
 
 
 def write_shader(cache):
@@ -68,7 +141,8 @@ input:focus{outline:3px solid #8ebaff}label{display:block;margin:24px 0 8px}
 <p>On the same home network, open <strong>You → Home PC enhancement → Scan PC QR code</strong>.
 Point your phone at this code, then tap <strong>Pair PC</strong>.</p>
 <div class="qr" role="img" aria-label="Private PC pairing QR code">''' + svg + '''</div>
-<p>Keep the companion terminal open and this PC awake while watching.
+<p>Using a Windows hotspot? In the phone app, enter the PC hotspot IPv4 address in the optional PC address field. An already paired phone can reconnect at another address without scanning again.
+Keep the companion terminal open and this PC awake while watching.
 This code changes whenever the companion restarts.</p>
 <label for="pairing">Or copy the private pairing link</label><input id="pairing" readonly value="'''
         + html.escape(pairing, quote=True) + '''">
@@ -271,7 +345,10 @@ class Session:
     def read_segment(self, target):
         if target.stat().st_size > 64 * 1024 ** 2:
             raise ValueError('Segment exceeds the prototype size limit.')
-        return target.read_bytes()
+        data = continuous_transport_stream(target.read_bytes())
+        if len(data) > 64 * 1024 ** 2:
+            raise ValueError("Segment exceeds the prototype size limit.")
+        return data
 
     def segment(self, index, exporting=False):
         if self.status != 'ready' or not 0 <= index < math.ceil(self.duration / self.segment_seconds - 1e-9):
@@ -637,7 +714,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def authorized(self):
         supplied = self.headers.get('Authorization', '')
-        if self.headers.get('Origin') or not secrets.compare_digest(supplied.encode(), ('Bearer ' + self.server.app.token).encode()):
+        if not private_ipv4(self.client_address[0]) or self.headers.get('Origin') or not secrets.compare_digest(supplied.encode(), ('Bearer ' + self.server.app.token).encode()):
             self.reply(401, {'error': 'Pair this phone with the PC again.'})
             return False
         return True
@@ -837,23 +914,19 @@ def hardware_check(ffmpeg, cache):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--library', type=Path, default=Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'AnimeCloud' / 'library')
-    parser.add_argument('--host', help='PC LAN IPv4 address; defaults to the primary network adapter')
+    parser.add_argument('--host', help='Restrict the listener to this private IPv4 address; default accepts LAN and hotspot peers')
     parser.add_argument('--port', default=47991, type=int)
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--ffprobe', default='ffprobe')
     parser.add_argument('--software-test', action='store_true', help='Transport test only: CPU scaling, no Anime4K/NVIDIA enhancement')
     args = parser.parse_args()
+    bind_host = args.host or '0.0.0.0'
     if not args.host:
         try:
             args.host = default_address()
         except OSError:
             parser.error('Could not find your home-network address. Supply --host, e.g. --host 192.168.1.20.')
-    try:
-        address = ipaddress.ip_address(args.host)
-    except ValueError:
-        parser.error('--host must be a private LAN IPv4 address.')
-    networks = [ipaddress.ip_network(value) for value in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8')]
-    if address.version != 4 or not any(address in network for network in networks):
+    if not private_ipv4(args.host):
         parser.error('--host must be a private LAN IPv4 address.')
     for name in ('ffmpeg', 'ffprobe'):
         executable = shutil.which(getattr(args, name))
@@ -875,7 +948,7 @@ def main():
                 parser.error(str(error))
         cert_path, key_path, fingerprint = certificate(cache)
         app = Companion(args.ffmpeg, args.ffprobe, cache, args.software_test, args.library)
-        server = ThreadingHTTPServer((args.host, args.port), Handler)
+        server = ThreadingHTTPServer((bind_host, args.port), Handler)
         server.app = app
         server.timeout = 1
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

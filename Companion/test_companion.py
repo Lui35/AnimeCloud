@@ -28,6 +28,12 @@ class CompanionTests(unittest.TestCase):
             self.assertNotIn('<script', page)
             self.assertNotIn('src="http', page)
 
+    def test_private_networks_include_hotspot_and_exclude_public_peers(self):
+        for address in ('127.0.0.1', '10.0.0.2', '172.16.1.1', '192.168.100.104', '192.168.137.2'):
+            self.assertTrue(pc.private_ipv4(address))
+        for address in ('8.8.8.8', '0.0.0.0', '169.254.1.2', '::1', 'example.org'):
+            self.assertFalse(pc.private_ipv4(address))
+
     def test_source_policy_and_dns_pinning(self):
         for source in ('file:///etc/passwd', 'http://example.org/video.mp4',
                        'https://user:password@example.org/video.mp4', 'https://example.org:8080/video.mp4'):
@@ -81,11 +87,34 @@ class CompanionTests(unittest.TestCase):
                 (session.directory / '0.ts').write_bytes(b'old broken audio')
                 for index in (2, 0, 1):
                     session.segment(index)
+                cached_bytes = session.segment(0)
                 # Cached seeking must not wait behind an unrelated render/export.
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     with session.lock, app.render_lock:
                         cached = executor.submit(session.segment, 0)
-                        self.assertEqual(cached.result(timeout=1), (session.stream_directory / '0.ts').read_bytes())
+                        self.assertEqual(cached.result(timeout=1), cached_bytes)
+                served = [session.segment(i) for i in range(3)]
+                counters = {}
+                for data in served:
+                    self.assertEqual(pc.continuous_transport_stream(data), data)
+                    for offset in range(0, len(data), 188):
+                        self.assertEqual(data[offset], 0x47)
+                        pid = ((data[offset + 1] & 31) << 8) | data[offset + 2]
+                        if pid == 8191: continue
+                        counter = data[offset + 3] & 15
+                        payload = bool(data[offset + 3] & 0x10)
+                        if pid in counters:
+                            self.assertEqual(counter, (counters[pid] + payload) % 16, f'PID {pid} continuity')
+                        counters[pid] = counter
+                for i, data in enumerate(served):
+                    fixed = root / f'served-{i}.ts'
+                    fixed.write_bytes(data)
+                    def packets(file):
+                        result = subprocess.run(['ffprobe', '-v', 'error', '-show_packets', '-show_data_hash', 'sha256',
+                            '-show_entries', 'packet=codec_type,pts,dts,duration,data_hash', '-of', 'json', str(file)],
+                            capture_output=True, check=True)
+                        return json.loads(result.stdout)['packets']
+                    self.assertEqual(packets(fixed), packets(session.stream_directory / f'{i}.ts'))
                 previous = {}
                 for index in range(3):
                     result = subprocess.run(['ffprobe', '-v', 'error', '-show_packets', '-show_entries',
@@ -102,7 +131,7 @@ class CompanionTests(unittest.TestCase):
                 self.assertNotIn(b'DISCONTINUITY', session.playlist())
                 # Whole-stream decoding catches repeated AAC encoder padding as excess samples.
                 joined = root / 'joined.ts'
-                joined.write_bytes(b''.join((session.stream_directory / f'{i}.ts').read_bytes() for i in range(3)))
+                joined.write_bytes(b''.join(served))
                 pcm = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(joined), '-vn', '-ac', '1',
                                       '-f', 'f32le', '-'], capture_output=True, check=True).stdout
                 reference = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(session.stream_directory / 'audio/index.m3u8'),

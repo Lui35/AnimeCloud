@@ -29,6 +29,18 @@ final class HomePCTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(HomePCPairing.self, from: JSONEncoder().encode(pairing)), pairing)
     }
 
+    func testHotspotAddressRetainsPairingCredentialsAndRejectsPublicAddresses() throws {
+        let pairing = try HomePCPairing(link: link())
+        let hotspot = try pairing.atAddress("192.168.137.1")
+        XCTAssertEqual(hotspot.host, "192.168.137.1")
+        XCTAssertEqual(hotspot.port, pairing.port)
+        XCTAssertEqual(hotspot.token, pairing.token)
+        XCTAssertEqual(hotspot.fingerprint, pairing.fingerprint)
+        for invalid in ["8.8.8.8", "example.org", "192.168.137.1:47991", "192.168.137.1&port=80"] {
+            XCTAssertThrowsError(try pairing.atAddress(invalid))
+        }
+    }
+
     @MainActor
     func testLocalCompanionPlaybackIfFixtureRunning() async throws {
         // Optional integration: run Companion/integration_fixture.py on the simulator's Mac.
@@ -74,6 +86,7 @@ final class HomePCTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(100))
         }
         XCTAssertGreaterThan(player.currentTime().seconds, 12.2, "Playback must cross a segment boundary after seeking.")
+        guard player.currentTime().seconds > 12.2 else { return }
         let backwardSeek = await player.seek(to: CMTime(seconds: 2, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         XCTAssertTrue(backwardSeek)
         XCTAssertEqual(player.currentTime().seconds, 2, accuracy: 0.2)
