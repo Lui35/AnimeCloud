@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+from fractions import Fraction
 import hashlib
 import html
 import http.client
@@ -167,12 +168,13 @@ def probe(ffprobe, source, resolution=1080):
     return duration, max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2)
 
 
-def segment_command(ffmpeg, source, output, index, duration, width, height, software):
+def segment_command(ffmpeg, source, output, index, duration, width, height, software, start=None):
+    start = index * SEGMENT_SECONDS if start is None else start
     command = [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y']
     if not software:
         command += ['-init_hw_device', 'vulkan=gpu:NVIDIA', '-filter_hw_device', 'gpu']
-    command += ['-ss', str(index * SEGMENT_SECONDS), '-protocol_whitelist', 'file',
-                '-f', 'mov', '-i', str(source), '-t', f'{duration:.6f}', '-map', '0:v:0', '-map', '0:a:0?']
+    command += ['-ss', str(start), '-protocol_whitelist', 'file',
+                '-f', 'mov', '-i', str(source), '-t', f'{duration:.6f}', '-map', '0:v:0']
     if software:
         command += ['-vf', f'scale={width}:{height},setsar=1', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20']
     else:
@@ -180,8 +182,10 @@ def segment_command(ffmpeg, source, output, index, duration, width, height, soft
                     'hwdownload,format=yuv420p,setsar=1',
                     '-c:v', 'h264_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', '17', '-b:v', '24M' if height > 1080 else '12M',
                     '-maxrate', '40M' if height > 1080 else '20M', '-bufsize', '80M' if height > 1080 else '40M']
-    # Independent TS files use explicit playlist discontinuities, including after seeks.
-    command += ['-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-ac', '2',
+    # Keep the source frame grid and global timestamps; never restart an audio encoder here.
+    command += ['-pix_fmt', 'yuv420p', '-bf', '0', '-fps_mode', 'passthrough', '-an',
+                '-output_ts_offset', str(1 + start),
+                '-mpegts_copyts', '1', '-muxdelay', '0',
                 '-sn', '-dn', '-metadata', 'title=', '-f', 'mpegts', str(output)]
     return command
 
@@ -196,12 +200,16 @@ class Session:
         self.directory = app.library / self.id
         self.directory.mkdir(parents=True, exist_ok=True)
         self.source = self.directory / 'source.mp4'
+        # Preserve original uploads, but do not reuse the old independently encoded audio chunks.
+        self.stream_directory = self.directory / 'stream-v2'
+        self.stream_directory.mkdir(exist_ok=True)
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
         self.status = 'awaiting-upload' if source_url == 'upload' and not self.source.exists() else 'preparing'
         self.error = None
         self.touched = time.monotonic()
         self.duration = 0
+        self.segment_seconds = SEGMENT_SECONDS
         self.process = None
         self.width = self.height = 0
         self.export_status = 'ready' if (self.directory / 'enhanced.mp4').exists() else 'idle'
@@ -225,36 +233,36 @@ class Session:
                     finally:
                         temporary.unlink(missing_ok=True)
                 self.duration, self.width, self.height = probe(self.app.ffprobe, self.source, self.resolution)
+                self.prepare_stream()
                 self.status = 'ready'
         except Exception as error:
             self.error = str(error) if isinstance(error, ValueError) else 'The PC could not prepare this source. Check the source and FFmpeg installation.'
             self.status = 'failed'
 
     def playlist(self):
-        lines = ['#EXTM3U', '#EXT-X-VERSION:3', f'#EXT-X-TARGETDURATION:{SEGMENT_SECONDS}',
+        lines = ['#EXTM3U', '#EXT-X-VERSION:3', f'#EXT-X-TARGETDURATION:{math.ceil(self.segment_seconds)}',
                  '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:VOD', '#EXT-X-INDEPENDENT-SEGMENTS']
-        for index in range(math.ceil(self.duration / SEGMENT_SECONDS)):
-            if index:
-                lines.append('#EXT-X-DISCONTINUITY')
-            length = min(SEGMENT_SECONDS, self.duration - index * SEGMENT_SECONDS)
+        for index in range(math.ceil(self.duration / self.segment_seconds - 1e-9)):
+            length = min(self.segment_seconds, self.duration - index * self.segment_seconds)
             lines.extend([f'#EXTINF:{length:.6f},', f'{index}.ts'])
         return ('\n'.join(lines + ['#EXT-X-ENDLIST', ''])).encode()
 
     def segment(self, index):
-        if self.status != 'ready' or not 0 <= index < math.ceil(self.duration / SEGMENT_SECONDS):
+        if self.status != 'ready' or not 0 <= index < math.ceil(self.duration / self.segment_seconds - 1e-9):
             raise ValueError('Segment is not available.')
         with self.lock, self.app.render_lock, keep_awake():
             if self.cancelled.is_set():
                 raise ValueError('Session stopped.')
-            target = self.directory / f'{index}.ts'
+            target = self.stream_directory / f'{index}.ts'
             if not target.exists():
                 self.app.check_space(64 * 1024 ** 2)
-                if sum(p.stat().st_size for p in self.directory.iterdir() if p.is_file()) > MAX_CACHE_BYTES:
+                if sum(p.stat().st_size for p in self.directory.rglob('*') if p.is_file()) > MAX_CACHE_BYTES:
                     raise ValueError('This episode exceeds the 8 GiB PC storage limit.')
                 temporary = target.with_suffix('.partial')
-                length = min(SEGMENT_SECONDS, self.duration - index * SEGMENT_SECONDS)
-                command = segment_command(self.app.ffmpeg, self.source, temporary, index, length,
-                                          self.width, self.height, self.app.software)
+                length = min(self.segment_seconds, self.duration - index * self.segment_seconds)
+                video = self.stream_directory / 'video.partial'
+                command = segment_command(self.app.ffmpeg, self.source, video, index, length,
+                                          self.width, self.height, self.app.software, index * self.segment_seconds)
                 try:
                     process = subprocess.Popen(command, cwd=self.app.cache, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     self.process = process
@@ -272,13 +280,75 @@ class Session:
                         raise subprocess.CalledProcessError(process.returncode, command)
                     if self.cancelled.is_set():
                         raise ValueError('Session stopped.')
+                    audio = self.stream_directory / 'audio' / f'{index}.ts'
+                    if audio.exists():
+                        command = [self.app.ffmpeg, '-nostdin', '-v', 'error', '-y', '-copyts',
+                                   '-protocol_whitelist', 'file', '-f', 'mpegts', '-i', str(video),
+                                   '-protocol_whitelist', 'file', '-f', 'mpegts', '-i', str(audio), '-map', '0:v:0', '-map', '1:a:0',
+                                   '-c', 'copy', '-mpegts_copyts', '1', '-muxdelay', '0', '-f', 'mpegts', str(temporary)]
+                        subprocess.run(command, capture_output=True, check=True, timeout=30)
+                    else:
+                        video.replace(temporary)
                     temporary.replace(target)
                 except (subprocess.SubprocessError, OSError):
                     temporary.unlink(missing_ok=True)
                     raise ValueError('Enhancement failed. Check NVIDIA drivers, NVENC, Vulkan and FFmpeg libplacebo support.') from None
+                finally:
+                    video.unlink(missing_ok=True)
             if target.stat().st_size > 64 * 1024 ** 2:
                 raise ValueError('Segment exceeds the prototype size limit.')
             return target.read_bytes()
+
+    def prepare_stream(self):
+        info = subprocess.run([self.app.ffprobe, '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
+                               '-show_streams', '-of', 'json', str(self.source)],
+                              capture_output=True, check=True, timeout=30)
+        streams = json.loads(info.stdout)['streams']
+        video = next(stream for stream in streams if stream['codec_type'] == 'video')
+        try:
+            rate = Fraction(video.get('avg_frame_rate', '0/1'))
+        except (ValueError, ZeroDivisionError):
+            rate = 0
+        if 0 < rate <= 240:
+            self.segment_seconds = float(max(1, round(SEGMENT_SECONDS * rate)) / rate)
+        try:
+            duration = float(video.get('duration', self.duration))
+        except ValueError:
+            duration = self.duration
+        if math.isfinite(duration) and 0 < duration <= self.duration + 1:
+            self.duration = duration
+        audio = self.stream_directory / 'audio'
+        if (audio / 'index.m3u8').exists():
+            return
+        self.app.check_space(math.ceil(self.duration * 32000) + 1024 ** 2)
+        if not any(stream['codec_type'] == 'audio' for stream in streams):
+            return
+        partial = self.stream_directory / 'audio.partial'
+        shutil.rmtree(partial, ignore_errors=True)
+        partial.mkdir()
+        # One AAC encoder for the whole episode retains overlap/priming state across every cut.
+        command = [self.app.ffmpeg, '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file',
+                   '-f', 'mov', '-i', str(self.source), '-map', '0:a:0', '-vn', '-sn', '-dn',
+                   '-af', 'aresample=48000:async=1:first_pts=0,apad', '-c:a', 'aac', '-b:a', '192k', '-ac', '2',
+                   '-t', str(self.duration), '-output_ts_offset', '1', '-f', 'hls',
+                   '-hls_time', str(self.segment_seconds), '-hls_list_size', '0', '-hls_playlist_type', 'vod',
+                   '-hls_segment_options', 'mpegts_copyts=1:mpegts_flags=+resend_headers',
+                   '-hls_segment_filename', str(partial / '%d.ts'), str(partial / 'index.m3u8')]
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.process = process
+        try:
+            if self.cancelled.is_set():
+                process.terminate()
+            process.wait(timeout=300)
+            if process.returncode or self.cancelled.is_set():
+                raise ValueError('Could not prepare continuous audio. Try original playback.')
+            partial.replace(audio)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            self.process = None
+            shutil.rmtree(partial, ignore_errors=True)
 
     def upload(self, stream, length):
         with self.lock, keep_awake():
@@ -304,6 +374,7 @@ class Session:
                         raise ValueError('Upload an MP4 video.')
                 self.duration, self.width, self.height = probe(self.app.ffprobe, temporary, self.resolution)
                 temporary.replace(self.source)
+                self.prepare_stream()
                 self.status = 'ready'
             finally:
                 temporary.unlink(missing_ok=True)
@@ -322,14 +393,14 @@ class Session:
     def render_export(self):
         temporary = self.directory / 'enhanced.partial'
         try:
-            count = math.ceil(self.duration / SEGMENT_SECONDS)
+            count = math.ceil(self.duration / self.segment_seconds - 1e-9)
             for index in range(count):
                 self.segment(index)
                 self.export_progress = (index + 1) / (count + 1)
             with self.lock, self.app.render_lock, keep_awake():
-                self.app.check_space(sum(p.stat().st_size for p in self.directory.glob('*.ts')))
+                self.app.check_space(sum(p.stat().st_size for p in self.stream_directory.glob('*.ts')))
                 manifest = self.directory / 'segments.txt'
-                manifest.write_text(''.join(f"file '{index}.ts'\nduration {min(SEGMENT_SECONDS, self.duration - index * SEGMENT_SECONDS):.6f}\n" for index in range(count)))
+                manifest.write_text(''.join(f"file 'stream-v2/{index}.ts'\nduration {min(self.segment_seconds, self.duration - index * self.segment_seconds):.6f}\n" for index in range(count)))
                 command = [self.app.ffmpeg, '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file',
                            '-f', 'concat', '-safe', '1', '-i', str(manifest),
                            '-protocol_whitelist', 'file', '-f', 'mov', '-i', str(self.source),

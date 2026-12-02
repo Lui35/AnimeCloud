@@ -47,7 +47,7 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(command[command.index('-ss') + 1], '18')
         self.assertEqual(command[command.index('-protocol_whitelist') + 1], 'file')
         self.assertIn('custom_shader_path=anime4k.glsl', command[command.index('-vf') + 1])
-        self.assertIn('/tmp/a file.mp4', command)
+        self.assertIn(str(Path('/tmp/a file.mp4')), command)
 
     def test_full_aahq_chain_is_packaged_in_official_order(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -57,6 +57,53 @@ class CompanionTests(unittest.TestCase):
             self.assertTrue('Restore-CNN-(VL)' in shader)
             self.assertTrue('Upscale-CNN-x2-(VL)' in shader)
             self.assertLess(shader.index('Restore-CNN-(VL)'), shader.index('Upscale-CNN-x2-(VL)'))
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
+    def test_audio_and_fractional_frame_timestamps_are_continuous(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'source.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+                            'testsrc2=size=160x90:rate=24000/1001', '-f', 'lavfi', '-i',
+                            'sine=frequency=440:sample_rate=44100', '-t', '18', '-c:v', 'libx264',
+                            '-preset', 'ultrafast', '-c:a', 'aac', str(source)], capture_output=True, check=True)
+            app = pc.Companion('ffmpeg', 'ffprobe', root, software=True)
+            with patch.object(app, 'check_space'), patch.object(pc, 'download_source',
+                    side_effect=lambda url, path, cancelled: shutil.copyfile(source, path)):
+                session = pc.Session(app, 'https://example.org/continuous.mp4')
+                session.worker.join(timeout=30)
+                self.assertEqual(session.status, 'ready', session.error)
+                self.assertAlmostEqual(session.segment_seconds, 6.006)
+                session.width, session.height = 160, 90
+                # Simulate an old library: the source is reusable, obsolete stream chunks are not.
+                (session.directory / '0.ts').write_bytes(b'old broken audio')
+                for index in (2, 0, 1):
+                    session.segment(index)
+                previous = {}
+                for index in range(3):
+                    result = subprocess.run(['ffprobe', '-v', 'error', '-show_packets', '-show_entries',
+                        'packet=codec_type,pts_time,duration_time', '-of', 'json',
+                        str(session.stream_directory / f'{index}.ts')], capture_output=True, check=True)
+                    packets = json.loads(result.stdout)['packets']
+                    for kind, tolerance in (('audio', 1/48000), ('video', 1/90000)):
+                        track = [p for p in packets if p['codec_type'] == kind]
+                        if kind in previous:
+                            end = float(previous[kind]['pts_time']) + float(previous[kind]['duration_time'])
+                            self.assertAlmostEqual(float(track[0]['pts_time']), end, delta=tolerance)
+                        previous[kind] = track[-1]
+                self.assertEqual(session.playlist().count(b'#EXTINF:'), 3)
+                self.assertNotIn(b'DISCONTINUITY', session.playlist())
+                # Whole-stream decoding catches repeated AAC encoder padding as excess samples.
+                joined = root / 'joined.ts'
+                joined.write_bytes(b''.join((session.stream_directory / f'{i}.ts').read_bytes() for i in range(3)))
+                pcm = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(joined), '-vn', '-ac', '1',
+                                      '-f', 'f32le', '-'], capture_output=True, check=True).stdout
+                reference = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(session.stream_directory / 'audio/index.m3u8'),
+                                            '-ac', '1', '-f', 'f32le', '-'], capture_output=True, check=True).stdout
+                self.assertEqual(pcm, reference[:len(pcm)])
+                # AAC can place its final padding frame just beyond the video duration.
+                self.assertLessEqual(len(reference) - len(pcm), 1024 * 4)
+                session.stop()
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
     def test_authenticated_tls_stream_seek_cache_and_cleanup(self):
@@ -113,12 +160,13 @@ class CompanionTests(unittest.TestCase):
                 status, playlist = request(path + '/index.m3u8')
                 self.assertEqual(status, 200)
                 self.assertIn(b'#EXT-X-ENDLIST', playlist)
+                self.assertNotIn(b'#EXT-X-DISCONTINUITY', playlist)
                 self.assertIn(b'#EXTINF:2.000000,', playlist)
                 # Seek to the last segment before generating the first.
                 status, last = request(path + '/2.ts')
                 self.assertEqual(status, 200)
                 self.assertGreater(len(last), 188)
-                self.assertFalse((app.session.directory / '0.ts').exists())
+                self.assertFalse((app.session.stream_directory / '0.ts').exists())
                 self.assertEqual(request(path + '/2.ts')[1], last)
                 status, first = request(path + '/0.ts')
                 self.assertEqual(status, 200)
