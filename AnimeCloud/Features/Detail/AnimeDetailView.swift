@@ -712,7 +712,7 @@ struct PlayerSheet: View {
                         Text(usesHomePC ? preparationMessage : (progressStore.progress(for: episode.id) == nil ? "Preparing playback…" : "Preparing your resume point…"))
                             .font(.subheadline).foregroundStyle(.white.opacity(0.7))
                         if usesHomePC {
-                            Text("Your PC uses Anime4K A+A HQ. Existing PC copies are reused.")
+                            Text("Your PC uses Anime4K A+A HQ. Temporary PC files are cleared when you leave the episode.")
                                 .font(.caption).foregroundStyle(.secondary)
                             Button("Continue original video", action: continueOriginalPlayback)
                                 .buttonStyle(.bordered)

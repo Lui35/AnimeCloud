@@ -32,6 +32,44 @@ class CompanionTests(unittest.TestCase):
             self.assertIn('Wi-Fi hotspot: 192.168.137.1', page)
             self.assertIn(hotspot.replace('&', '&amp;'), page)
 
+    def test_temporary_cache_cleans_old_episodes_without_other_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            library = root / 'library'
+            old = library / ('a' * 64)
+            old.mkdir(parents=True)
+            (old / 'source.mp4').write_bytes(b'old')
+            unrelated = library / 'notes.txt'
+            unrelated.write_text('keep')
+            app = pc.Companion('ffmpeg', 'ffprobe', root, software=True)
+            self.assertTrue(old.exists())  # A second instance must claim its port before cleanup.
+            app.clear_library()
+            self.assertFalse(old.exists())
+            current = library / ('b' * 64)
+            current.mkdir()
+            (current / 'source.ranges').write_bytes(b'current')
+            app.clear_library(keep=current)
+            self.assertTrue(current.exists())
+            self.assertEqual(unrelated.read_text(), 'keep')
+            app.remove_episode(current)
+            self.assertFalse(current.exists())
+            with self.assertRaises(ValueError): app.remove_episode(root)
+
+    def test_metadata_failure_logs_stderr_without_private_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = pc.Companion('ffmpeg', 'ffprobe', root, software=True)
+            error = subprocess.CalledProcessError(1, ['ffprobe'], stderr=b'Permission denied https://example.org/private.mp4?token=secret')
+            def download(_url, destination, cancelled, progress=None): destination.write_bytes(b'fixture')
+            with patch.object(app, 'check_space'), patch.object(pc, 'download_source', side_effect=download), patch.object(pc, 'probe', side_effect=error), self.assertLogs(pc.LOGGER, level='ERROR') as logs:
+                session = pc.Session(app, 'https://example.org/private.mp4')
+                session.worker.join(timeout=5)
+            self.assertEqual(session.status, 'failed')
+            self.assertIn('Permission denied', '\n'.join(logs.output))
+            self.assertNotIn('secret', '\n'.join(logs.output))
+            session.stop()
+            self.assertFalse(session.directory.exists())
+
     def test_private_networks_include_hotspot_and_exclude_public_peers(self):
         for address in ('127.0.0.1', '10.0.0.2', '172.16.1.1', '192.168.100.104', '192.168.137.2'):
             self.assertTrue(pc.private_ipv4(address))
@@ -338,7 +376,7 @@ class CompanionTests(unittest.TestCase):
                 path = '/v1/sessions/' + second_id
                 directory = app.session.directory
                 self.assertEqual(request(path, 'DELETE')[0], 200)
-                self.assertTrue(directory.exists())
+                self.assertFalse(directory.exists())
                 self.assertEqual(request(path + '/0.ts')[0], 404)
                 # Upload a downloaded episode, reject corruption, render an offline MP4, and reuse it.
                 data = fixture.read_bytes()
@@ -402,15 +440,25 @@ class CompanionTests(unittest.TestCase):
                 self.assertAlmostEqual(duration, 14, delta=.25)
                 self.assertEqual((width, height), (1920, 1080))
                 self.assertEqual(request(upload_path, 'DELETE')[0], 200)
-                # Reconstruct from the persisted library, without sending the original file again.
-                status, response = request('/v1/sessions', 'POST', {'source': 'cached', 'episode': 'downloaded-fixture'})
-                self.assertEqual(json.loads(response)['id'], upload_id)
-                for _ in range(100):
-                    if app.session.status != 'preparing': break
-                    time.sleep(.02)
-                self.assertEqual(app.session.status, 'ready')
-                self.assertEqual(app.session.export_status, 'ready')
-                self.assertEqual(request(upload_path + '/enhanced.mp4')[1], enhanced)
+                # Phone copies survive; the PC has no saved episode after leaving playback.
+                self.assertTrue(file.exists())
+                self.assertEqual(json.loads(request('/v1/sessions', 'POST', {'source': 'cached', 'episode': 'downloaded-fixture'})[1])['status'], 'missing')
+                # Leaving during an export stops its process before removing the working files.
+                status, response = request('/v1/sessions', 'POST', upload_body)
+                closing_path = '/v1/sessions/' + json.loads(response)['id']
+                self.assertEqual(request(closing_path + '/source', 'PUT', data)[0], 200)
+                closing_directory = app.session.directory
+                slow[-1] = str(closing_directory / 'enhanced.partial')
+                with patch.object(pc, 'export_command', return_value=slow):
+                    self.assertEqual(request(closing_path + '/export', 'POST', {'reuseSegments': 'false'})[0], 202)
+                    for _ in range(100):
+                        if app.session.export_process is not None: break
+                        time.sleep(.02)
+                    closing_process = app.session.export_process
+                    self.assertIsNotNone(closing_process)
+                    self.assertEqual(request(closing_path, 'DELETE')[0], 200)
+                    self.assertIsNotNone(closing_process.poll())
+                    self.assertFalse(closing_directory.exists())
                 self.assertEqual(request('/v1/sessions', 'POST', {**upload_body, 'resolution': '9999'})[0], 400)
             finally:
                 server.shutdown()

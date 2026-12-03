@@ -163,6 +163,7 @@ struct HomePCResponse: Decodable {
     var downloadTotal: Int?
     var isolatedPlayback: Bool?
     var persistentPairing: Bool?
+    var temporaryCache: Bool?
     var duration: Double?
     var exportStatus: String?
     var exportProgress: Double?
@@ -463,7 +464,7 @@ struct HomePCSetupView: View {
                     } header: {
                         Text("Paired computer")
                     } footer: {
-                        Text("Changes apply to the next PC session. In the player’s Playback source menu, choose Play enhanced on PC or Save enhanced copy. Original downloads stay intact. Saved enhanced copies work offline without the PC. The PC retains episodes for reuse (20 GiB limit).")
+                        Text("Changes apply to the next PC session. In the player’s Playback source menu, choose Play enhanced on PC or Save enhanced copy. Original downloads stay intact. Saved enhanced copies work offline without the PC. The PC keeps temporary files only for the current episode, then clears them when you leave or switch episodes.")
                     }
                 }
             }
@@ -543,6 +544,9 @@ struct HomePCSetupView: View {
                 message = response.mode == "software-test"
                     ? "Connected in software test mode. Anime4K and NVIDIA enhancement are disabled on the PC."
                     : "Connected to \(response.name ?? "Home PC"). Anime4K A+A HQ is ready."
+                if response.temporaryCache != true {
+                    message = (message ?? "Connected.") + " Update the Windows companion to clear temporary episode files after playback."
+                }
                 if response.persistentPairing != true {
                     message = (message ?? "Connected.") + " Update the Windows companion to keep pairing across restarts."
                 }
@@ -614,7 +618,7 @@ struct HomePCSaveView: View {
                 Text("Save enhanced copy").font(.title2.bold())
                 Text(message).multilineTextAlignment(.center)
                 if !finished && !failed { ProgressView(value: progress).accessibilityLabel("PC enhancement progress") }
-                Text("Keep AnimeCloud open for the transfer. Your original stays intact. The PC keeps its enhanced copy for reuse.")
+                Text("Keep AnimeCloud open for the transfer. Your original stays intact. Temporary PC files are cleared when this session ends.")
                     .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if !finished && !failed {
                     Text("Cancel stops the PC render and the phone transfer.")

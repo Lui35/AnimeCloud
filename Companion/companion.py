@@ -417,6 +417,7 @@ class Session:
         cache_id = hashlib.sha256(identity.encode()).hexdigest()
         self.id = hashlib.sha256((identity + ":" + playback).encode()).hexdigest() if playback else cache_id
         self.directory = app.library / cache_id
+        app.clear_library(keep=self.directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.source = self.directory / 'source.mp4'
         self.source_proxy = None
@@ -465,6 +466,9 @@ class Session:
                     try:
                         self.source_proxy = SourceCache(source_url, self.directory, self.cancelled,
                             source_request, LOGGER, self.app.check_space, self.download_progress, MAX_SOURCE_BYTES)
+                        if self.cancelled.is_set():
+                            self.source_proxy.close()
+                            raise ValueError('Session stopped.')
                         if self.source_proxy.reset_cache:
                             shutil.rmtree(self.stream_directory, ignore_errors=True)
                             self.stream_directory.mkdir()
@@ -487,6 +491,7 @@ class Session:
                     LOGGER.info('[%s] Reusing saved PC source.', self.id[:8])
                 self.stage = 'Reading video information'
                 self.duration, self.width, self.height = probe(self.app.ffprobe, self.input, self.resolution)
+                if self.cancelled.is_set(): raise ValueError('Session stopped.')
                 self.stage = 'Preparing continuous audio'
                 LOGGER.info('[%s] Preparing audio; duration %.1fs.', self.id[:8], self.duration)
                 self.prepare_stream()
@@ -494,6 +499,8 @@ class Session:
                 self.status = 'ready'
                 LOGGER.info('[%s] Ready for playback in %.1fs.', self.id[:8], time.monotonic() - started)
         except Exception as error:
+            if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                LOGGER.error('[%s] Process diagnostic: %s', self.id[:8], safe_error(error.stderr.decode('utf-8', errors='replace')))
             self.error = str(error) if isinstance(error, ValueError) else f'PC {self.stage.lower()} failed ({type(error).__name__}). See companion.log.'
             LOGGER.error('[%s] %s failed: %s: %s', self.id[:8], self.stage, type(error).__name__, safe_error(error))
             self.status = 'failed'
@@ -868,7 +875,7 @@ class Session:
                     self.export_error = 'The PC stopped, but its unfinished file is still in use. Try Cancel again.'
             self.export_done.set()
 
-    def stop(self):
+    def stop(self, keep_cache=False):
         LOGGER.info('[%s] Session closed; stopping its work.', self.id[:8])
         self.cancelled.set()
         self.cancel_export()
@@ -876,6 +883,11 @@ class Session:
         if process and process.poll() is None:
             try:
                 process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
             except OSError:
                 pass
         if self.source_proxy is not None:
@@ -884,7 +896,9 @@ class Session:
             self.worker.join(timeout=25)
         if self.export_worker and self.export_worker.is_alive():
             self.export_worker.join(timeout=25)
-        # Finished media and source files intentionally survive disconnects/restarts.
+        if not keep_cache:
+            with self.lock:
+                self.app.remove_episode(self.directory)
 
 
 class Companion:
@@ -897,6 +911,24 @@ class Companion:
         self.token = secrets.token_urlsafe(32)
         self.session = None
         self.lock = threading.Lock()
+
+    def remove_episode(self, directory):
+        directory = directory.resolve()
+        if directory.parent != self.library or not re.fullmatch('[0-9a-f]{64}', directory.name):
+            raise ValueError('Invalid episode cache directory.')
+        try:
+            if directory.exists():
+                shutil.rmtree(directory)
+                LOGGER.info('Removed temporary episode cache: %s.', directory.name[:8])
+        except OSError as error:
+            LOGGER.warning('Episode cache cleanup deferred until next session: %s.', type(error).__name__)
+
+    def clear_library(self, keep=None):
+        keep = keep.resolve() if keep is not None else None
+        # Only app-created episode folders are disposable; leave all other paths intact.
+        for directory in self.library.iterdir():
+            if directory != keep and re.fullmatch('[0-9a-f]{64}', directory.name) and directory.is_dir() and not directory.is_symlink():
+                self.remove_episode(directory)
 
     def check_space(self, needed):
         used = sum(p.stat().st_size for p in self.library.rglob('*') if p.is_file())
@@ -937,7 +969,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         app = self.server.app
         if self.path == '/v1/status':
-            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True})
+            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True, 'temporaryCache': True})
             return
         match = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)(?:/(index\.m3u8|\d+\.ts|enhanced\.mp4))?', self.path)
         with app.lock:
@@ -1044,7 +1076,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(409, {'error': 'The PC is saving another enhanced episode. Wait for it to finish.'})
                     return
                 if previous:
-                    previous.stop()
+                    previous.stop(keep_cache=previous.directory == self.server.app.library / cache_id)
                 session = Session(self.server.app, source, episode, resolution, digest, playback)
                 self.server.app.session = session
             self.reply(201, {'id': session.id, 'status': session.status})
@@ -1169,6 +1201,7 @@ def main():
                 parser.error(str(error))
         app = Companion(args.ffmpeg, args.ffprobe, cache, args.software_test, args.library)
         server = ThreadingHTTPServer((bind_host, args.port), Handler)
+        app.clear_library()
         cert_path, key_path, fingerprint, token = saved_identity(args.library.parent / "pairing", args.reset_pairing)
         app.token = token
         server.app = app
