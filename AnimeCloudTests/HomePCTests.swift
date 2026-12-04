@@ -41,6 +41,68 @@ final class HomePCTests: XCTestCase {
         }
     }
 
+    func testHotspotSwitchRetainsHomeAddressAndCredentials() throws {
+        let home = try HomePCPairing(link: link())
+        let hotspot = try home.connection(useHotspot: true)
+        XCTAssertEqual(hotspot.host, "192.168.137.1")
+        XCTAssertEqual(hotspot.port, home.port)
+        XCTAssertEqual(hotspot.token, home.token)
+        XCTAssertEqual(hotspot.fingerprint, home.fingerprint)
+        XCTAssertEqual(try home.connection(useHotspot: false), home)
+        XCTAssertEqual(home.host, "192.168.1.12")
+        XCTAssertThrowsError(try home.connection(useHotspot: true, hotspotAddress: "8.8.8.8"))
+        let routes = try hotspot.routes(homeAddress: home.host, hotspotAddress: "192.168.137.1")
+        XCTAssertEqual(routes.home, home)
+        XCTAssertTrue(routes.usesHotspot)
+        XCTAssertEqual(try home.routes(homeAddress: nil, hotspotAddress: "192.168.137.1").home, home)
+        XCTAssertFalse(try home.routes(homeAddress: nil, hotspotAddress: "192.168.137.1").usesHotspot)
+        XCTAssertThrowsError(try hotspot.routes(homeAddress: "8.8.8.8", hotspotAddress: "192.168.137.1"))
+    }
+
+    func testQualityRecommendationUsesSlowestSampleAndRenderHeadroom() throws {
+        let fast = [1080, 1440, 2160].map { HomePCRenderCheck(resolution: $0, clipSeconds: 6, renderSeconds: 4, outputBytes: 1_000_000) }
+        func report(_ samples: [Double], _ checks: [HomePCRenderCheck] = []) -> HomePCConnectionReport {
+            HomePCConnectionReport(date: Date(), samplesMbps: samples, renderChecks: checks)
+        }
+        XCTAssertEqual(HomePCConnectionReport.megabits(bytes: 8_000_000, seconds: 1), 64)
+        XCTAssertEqual(report([100, 90, 95], fast).recommended, .ultraHD)
+        XCTAssertEqual(report([90, 65, 75], fast).recommended, .quadHD)
+        XCTAssertEqual(report([60, 45, 55], fast).recommended, .fullHD)
+        XCTAssertNil(report([100, 35, 100], fast).recommended)
+        XCTAssertNil(report([.infinity, 100, 100], fast).recommended)
+        XCTAssertNil(report([0, 100, 100], fast).recommended)
+        let slow4K = [HomePCRenderCheck(resolution: 1080, clipSeconds: 6, renderSeconds: 3, outputBytes: 1_000_000),
+                      HomePCRenderCheck(resolution: 1440, clipSeconds: 6, renderSeconds: 4.5, outputBytes: 1_000_000),
+                      HomePCRenderCheck(resolution: 2160, clipSeconds: 6, renderSeconds: 6.2, outputBytes: 1_000_000)]
+        XCTAssertEqual(report([100, 100, 100], slow4K).recommended, .quadHD)
+        let combinedSlow = [fast[0], fast[1], HomePCRenderCheck(resolution: 2160, clipSeconds: 6, renderSeconds: 4.8, outputBytes: 18_000_000)]
+        XCTAssertEqual(report([100, 100, 100], combinedSlow).recommended, .quadHD, "Render and transfer must fit together, not only independently.")
+        XCTAssertTrue(report([100, 100, 100]).networkOnly)
+        XCTAssertEqual(report([100, 100, 100]).recommended, .ultraHD)
+        let decoded = try JSONDecoder().decode(HomePCConnectionReport.self, from: JSONEncoder().encode(report([100, 90, 95], fast)))
+        XCTAssertEqual(decoded.recommended, .ultraHD)
+    }
+
+    @MainActor
+    func testConnectionBenchmarkIfFixtureRunning() async throws {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:47990/pairing")!)
+        request.timeoutInterval = 1
+        let data: Data
+        do { data = try await URLSession.shared.data(for: request).0 }
+        catch { throw XCTSkip("Local companion fixture is not running.") }
+        let fixture = try JSONDecoder().decode([String: String].self, from: data)
+        let pairing = try HomePCPairing(link: XCTUnwrap(fixture["link"]))
+        let client = HomePCClient(pairing: pairing)
+        let capability = try await client.json("/v1/status")
+        XCTAssertTrue(capability.outputResolutions?.contains(1440) == true)
+        var progress = [String]()
+        let report = try await client.benchmark { progress.append($0) }
+        XCTAssertEqual(report.samplesMbps.count, 3)
+        XCTAssertGreaterThan(report.minimumMbps, 0)
+        XCTAssertTrue(report.networkOnly)
+        XCTAssertEqual(progress.count, 4)
+    }
+
     func testSourcePreparationReportsDownloadProgressSafely() throws {
         let response = try JSONDecoder().decode(HomePCResponse.self, from: Data(#"{"stage":"Downloading video directly on PC","downloadBytes":1048576,"downloadTotal":2097152}"#.utf8))
         XCTAssertTrue(response.preparationMessage.contains("50%"))
@@ -73,7 +135,7 @@ final class HomePCTests: XCTestCase {
         XCTAssertEqual((expiredResponse as? HTTPURLResponse)?.statusCode, 502)
         XCTAssertTrue(expiredBridge.failureMessage?.contains("Session expired") == true)
         expiredBridge.stop()
-        let playback = try await HomePCPlayback.create(source: URL(string: "https://example.invalid/sample.mp4")!, pairing: pairing)
+        let playback = try await HomePCPlayback.create(source: URL(string: "https://example.invalid/sample.mp4")!, pairing: pairing, resolution: "1440")
         defer { playback.stop() }
         var preparationMessages = [String]()
         let url = try await playback.prepare { preparationMessages.append($0) }
@@ -96,6 +158,8 @@ final class HomePCTests: XCTestCase {
         }
         XCTAssertGreaterThan(player.currentTime().seconds, 12.2, "Playback must cross a segment boundary after seeking.")
         guard player.currentTime().seconds > 12.2 else { return }
+        XCTAssertEqual(player.currentItem?.presentationSize.width, 2560)
+        XCTAssertEqual(player.currentItem?.presentationSize.height, 1440)
         let backwardSeek = await player.seek(to: CMTime(seconds: 2, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         XCTAssertTrue(backwardSeek)
         XCTAssertEqual(player.currentTime().seconds, 2, accuracy: 0.2)

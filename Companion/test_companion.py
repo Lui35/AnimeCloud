@@ -189,6 +189,16 @@ class CompanionTests(unittest.TestCase):
         for invalid in ('https://example.org/video.mp4', 'http://169.254.169.254/source.mp4', 'http://127.0.0.1:47999/other.mp4'):
             with self.assertRaises(ValueError): pc.input_options(invalid)
 
+    def test_three_output_profiles_keep_aahq_and_correct_encoder_budgets(self):
+        for height, width, target, maximum in ((1080, 1920, '12M', '20M'), (1440, 2560, '18M', '30M'), (2160, 3840, '24M', '40M')):
+            command = pc.segment_command('ffmpeg', Path('source.mp4'), Path('section.ts'), 0, 6, width, height, False)
+            self.assertEqual(command[command.index('-b:v') + 1], target)
+            self.assertEqual(command[command.index('-maxrate') + 1], maximum)
+            self.assertIn('custom_shader_path=anime4k.glsl', command[command.index('-vf') + 1])
+            self.assertEqual(command[command.index('-cq') + 1], '17')
+        self.assertEqual(pc.output_profile(3840, 1600), pc.OUTPUT_PROFILES[2160])
+        self.assertEqual(pc.output_profile(2560, 1066), pc.OUTPUT_PROFILES[1440])
+
     def test_full_aahq_chain_is_packaged_in_official_order(self):
         with tempfile.TemporaryDirectory() as temporary:
             pc.write_shader(Path(temporary))
@@ -333,6 +343,22 @@ class CompanionTests(unittest.TestCase):
                 self.assertEqual(request('/v1/status', auth=False)[0], 401)
                 self.assertEqual(request('/v1/status', origin=True)[0], 401)
                 self.assertEqual(request('/v1/status')[0], 200)
+                capabilities = json.loads(request('/v1/status')[1])
+                self.assertEqual(capabilities['outputResolutions'], [1080, 1440, 2160])
+                self.assertTrue(capabilities['connectionBenchmark'])
+                benchmark = '/v1/benchmark/bytes/524288'
+                self.assertEqual(request(benchmark, auth=False)[0], 401)
+                self.assertEqual(request(benchmark, origin=True)[0], 401)
+                status, sample = request(benchmark)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(sample), 524288)
+                self.assertEqual(sample, app.benchmark_payload)
+                self.assertIsNone(app.session)
+                self.assertFalse(any(app.library.iterdir()))
+                self.assertEqual(request('/v1/benchmark/bytes/16777217')[0], 400)
+                with app.benchmark_lock:
+                    self.assertEqual(request(benchmark)[0], 409)
+
                 self.assertEqual(request('/v1/sessions', 'POST', {'source': 'file:///etc/passwd'})[0], 400)
                 with patch.object(pc, 'public_source'), patch.object(pc, 'download_source', side_effect=download):
                     status, response = request('/v1/sessions', 'POST', {'source': 'https://example.org/video.mp4', 'episode': 'seek-retry-fixture'})

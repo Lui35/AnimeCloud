@@ -46,10 +46,72 @@ struct HomePCPairing: Codable, Equatable {
         self.fingerprint = fingerprint
         self.token = token
     }
-    func atAddress(_ address: String) throws -> HomePCPairing {
-        try HomePCPairing(link: "animecloud-pc://pair?host=\(address)&port=\(port)&fingerprint=\(fingerprint)&token=\(token)")
+    func connection(useHotspot: Bool, hotspotAddress: String = "192.168.137.1") throws -> HomePCPairing {
+        useHotspot ? try atAddress(hotspotAddress) : self
     }
 
+    func routes(homeAddress: String?, hotspotAddress: String) throws -> (home: HomePCPairing, usesHotspot: Bool) {
+        let hotspot = host == hotspotAddress || host == "192.168.137.1"
+        if hotspot, let homeAddress { return (try atAddress(homeAddress), true) }
+        return (self, hotspot)
+    }
+
+    func atAddress(_ address: String) throws -> HomePCPairing {
+        do { return try HomePCPairing(link: "animecloud-pc://pair?host=\(address)&port=\(port)&fingerprint=\(fingerprint)&token=\(token)") }
+        catch { throw HomePCError.message("Enter a private IPv4 address such as 192.168.137.1, without a port or link.") }
+    }
+
+}
+
+enum HomePCQuality: String, CaseIterable, Codable, Identifiable {
+    case fullHD = "1080", quadHD = "1440", ultraHD = "2160"
+    var id: String { rawValue }
+    var title: String {
+        switch self { case .fullHD: "Full HD"; case .quadHD: "2K"; case .ultraHD: "4K" }
+    }
+    var detail: String {
+        switch self { case .fullHD: "1920 × 1080"; case .quadHD: "2560 × 1440"; case .ultraHD: "3840 × 2160" }
+    }
+    var safeMbps: Double {
+        switch self { case .fullHD: 40; case .quadHD: 60; case .ultraHD: 80 }
+    }
+    static func title(for resolution: String) -> String { Self(rawValue: resolution)?.title ?? "Full HD" }
+}
+
+struct HomePCRenderCheck: Codable {
+    let resolution: Int
+    let clipSeconds: Double
+    let renderSeconds: Double
+    let outputBytes: Int?
+    init(resolution: Int, clipSeconds: Double, renderSeconds: Double, outputBytes: Int? = nil) {
+        self.resolution = resolution; self.clipSeconds = clipSeconds; self.renderSeconds = renderSeconds; self.outputBytes = outputBytes
+    }
+    func supports(networkMbps: Double) -> Bool {
+        guard hasHeadroom, let outputBytes, outputBytes > 0, networkMbps.isFinite, networkMbps > 0 else { return false }
+        // A section is rendered before transfer. Reserve space for audio/TS overhead and time for jitter.
+        let transferSeconds = (Double(outputBytes) * 1.1 + clipSeconds * 32000) * 8 / networkMbps / 1_000_000
+        return renderSeconds + transferSeconds <= clipSeconds * 0.9
+    }
+    var hasHeadroom: Bool {
+        clipSeconds.isFinite && renderSeconds.isFinite && clipSeconds > 0 && renderSeconds > 0 && renderSeconds <= clipSeconds * 0.85
+    }
+}
+
+struct HomePCConnectionReport: Codable {
+    let date: Date
+    let samplesMbps: [Double]
+    let renderChecks: [HomePCRenderCheck]
+    var minimumMbps: Double { samplesMbps.count == 3 && samplesMbps.allSatisfy({ $0.isFinite && $0 > 0 }) ? (samplesMbps.min() ?? 0) : 0 }
+    var averageMbps: Double { minimumMbps > 0 ? samplesMbps.reduce(0, +) / Double(samplesMbps.count) : 0 }
+    var networkOnly: Bool { renderChecks.isEmpty }
+    func supports(_ quality: HomePCQuality) -> Bool {
+        minimumMbps >= quality.safeMbps && (networkOnly || renderChecks.contains { String($0.resolution) == quality.rawValue && $0.supports(networkMbps: minimumMbps) })
+    }
+    var recommended: HomePCQuality? { HomePCQuality.allCases.reversed().first(where: supports) }
+    static func megabits(bytes: Int, seconds: Double) -> Double {
+        guard bytes > 0, seconds.isFinite, seconds > 0 else { return 0 }
+        return Double(bytes) * 8 / seconds / 1_000_000
+    }
 }
 
 private final class HomePCTrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
@@ -98,13 +160,14 @@ final class HomePCClient: @unchecked Sendable {
 
     deinit { session.invalidateAndCancel() }
 
-    func request(_ path: String, method: String = "GET", body: [String: String]? = nil) async throws -> (Data, String) {
+    func request(_ path: String, method: String = "GET", body: [String: String]? = nil, timeout: TimeInterval = 120) async throws -> (Data, String) {
         guard path.hasPrefix("/v1/"), !path.contains(".."), !path.contains("?"),
               let url = URL(string: "https://\(pairing.host):\(pairing.port)\(path)") else {
             throw HomePCError.message("Invalid PC request.")
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        request.timeoutInterval = timeout
         request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
         if let body {
             request.httpBody = try JSONEncoder().encode(body)
@@ -145,8 +208,29 @@ final class HomePCClient: @unchecked Sendable {
         return mp4
     }
 
-    func json(_ path: String, method: String = "GET", body: [String: String]? = nil) async throws -> HomePCResponse {
-        let (data, _) = try await request(path, method: method, body: body)
+    func benchmark(onProgress: @MainActor (String) -> Void) async throws -> HomePCConnectionReport {
+        let status = try await json("/v1/status", timeout: 10)
+        guard status.connectionBenchmark == true else { throw HomePCError.message("Update the Windows companion to run the connection test.") }
+        func sample(_ bytes: Int) async throws -> Double {
+            let began = ProcessInfo.processInfo.systemUptime
+            let (data, type) = try await request("/v1/benchmark/bytes/\(bytes)", timeout: 12)
+            guard data.count == bytes, type.hasPrefix("application/octet-stream") else { throw HomePCError.message("The connection test was interrupted. Pause playback and try again.") }
+            return HomePCConnectionReport.megabits(bytes: data.count, seconds: max(0.001, ProcessInfo.processInfo.systemUptime - began))
+        }
+        await onProgress("Checking PC → iPhone speed…")
+        let pilot = try await sample(524288)
+        let size = pilot >= 80 ? 16777216 : pilot >= 30 ? 8388608 : pilot >= 8 ? 2097152 : 524288
+        var samples = [Double]()
+        for index in 1...3 {
+            try Task.checkCancellation()
+            await onProgress("Measuring connection · \(index) of 3…")
+            samples.append(try await sample(size))
+        }
+        return HomePCConnectionReport(date: Date(), samplesMbps: samples, renderChecks: status.renderBenchmarks ?? [])
+    }
+
+    func json(_ path: String, method: String = "GET", body: [String: String]? = nil, timeout: TimeInterval = 120) async throws -> HomePCResponse {
+        let (data, _) = try await request(path, method: method, body: body, timeout: timeout)
         return try JSONDecoder().decode(HomePCResponse.self, from: data)
     }
 }
@@ -164,6 +248,10 @@ struct HomePCResponse: Decodable {
     var isolatedPlayback: Bool?
     var persistentPairing: Bool?
     var temporaryCache: Bool?
+    var homeAddress: String?
+    var connectionBenchmark: Bool?
+    var outputResolutions: [Int]?
+    var renderBenchmarks: [HomePCRenderCheck]?
     var duration: Double?
     var exportStatus: String?
     var exportProgress: Double?
@@ -184,11 +272,18 @@ struct HomePCResponse: Decodable {
 @MainActor
 final class HomePCSettings: ObservableObject {
     static let shared = HomePCSettings()
-    @Published private(set) var pairing: HomePCPairing?
+    @Published private(set) var homePairing: HomePCPairing?
+    var pairing: HomePCPairing? { try? homePairing?.connection(useHotspot: useHotspot, hotspotAddress: hotspotAddress) }
+    @Published var useHotspot = UserDefaults.standard.bool(forKey: "playback.homePC.hotspot") {
+        didSet { UserDefaults.standard.set(useHotspot, forKey: "playback.homePC.hotspot") }
+    }
+    @Published private(set) var hotspotAddress = UserDefaults.standard.string(forKey: "playback.homePC.hotspotAddress") ?? "192.168.137.1"
+    @Published private(set) var name = UserDefaults.standard.string(forKey: "playback.homePC.name") ?? "Home PC"
+    @Published private(set) var reports = [String: HomePCConnectionReport]()
     @Published var enabled: Bool = false {
         didSet { UserDefaults.standard.set(enabled, forKey: "playback.homePC.enabled") }
     }
-    @Published var resolution: String = UserDefaults.standard.string(forKey: "playback.homePC.resolution") == "2160" ? "2160" : "1080" {
+    @Published var resolution: String = HomePCQuality(rawValue: UserDefaults.standard.string(forKey: "playback.homePC.resolution") ?? "")?.rawValue ?? "1080" {
         didSet { UserDefaults.standard.set(resolution, forKey: "playback.homePC.resolution") }
     }
     private static let keychain: [String: Any] = [
@@ -203,12 +298,17 @@ final class HomePCSettings: ObservableObject {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var value: CFTypeRef?
         if SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess, let data = value as? Data {
-            pairing = try? JSONDecoder().decode(HomePCPairing.self, from: data)
+            homePairing = try? JSONDecoder().decode(HomePCPairing.self, from: data)
         }
-        enabled = pairing != nil && UserDefaults.standard.bool(forKey: "playback.homePC.enabled")
+        if let homePairing, (try? homePairing.atAddress(hotspotAddress)) == nil { hotspotAddress = "192.168.137.1" }
+        if let saved = UserDefaults.standard.data(forKey: "playback.homePC.reports") {
+            reports = (try? JSONDecoder().decode([String: HomePCConnectionReport].self, from: saved)) ?? [:]
+        }
+        enabled = homePairing != nil && UserDefaults.standard.bool(forKey: "playback.homePC.enabled")
     }
 
-    func pair(_ pairing: HomePCPairing) throws {
+    func pair(_ pairing: HomePCPairing, name: String? = nil) throws {
+        let changedPC = homePairing?.fingerprint != pairing.fingerprint
         let data = try JSONEncoder().encode(pairing)
         let attributes: [String: Any] = [kSecValueData as String: data,
                                        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
@@ -221,7 +321,29 @@ final class HomePCSettings: ObservableObject {
         } else if status != errSecSuccess {
             throw HomePCError.message("Could not update the PC credentials in Keychain.")
         }
-        self.pairing = pairing
+        self.homePairing = pairing
+        if changedPC {
+            hotspotAddress = "192.168.137.1"
+            UserDefaults.standard.removeObject(forKey: "playback.homePC.hotspotAddress")
+        }
+        if let name { self.name = String(name.prefix(80)); UserDefaults.standard.set(self.name, forKey: "playback.homePC.name") }
+    }
+
+    func setAddress(_ address: String) throws {
+        guard let homePairing else { return }
+        let candidate = try homePairing.atAddress(address)
+        if useHotspot {
+            hotspotAddress = candidate.host
+            UserDefaults.standard.set(candidate.host, forKey: "playback.homePC.hotspotAddress")
+        } else { try pair(candidate) }
+    }
+
+    private func reportKey(_ pairing: HomePCPairing) -> String { "\(pairing.fingerprint):\(pairing.host):\(pairing.port):\(useHotspot)" }
+    var connectionReport: HomePCConnectionReport? { pairing.flatMap { reports[reportKey($0)] } }
+    func saveReport(_ report: HomePCConnectionReport, pairing: HomePCPairing) {
+        reports[reportKey(pairing)] = report
+        reports = Dictionary(uniqueKeysWithValues: reports.sorted { $0.value.date > $1.value.date }.prefix(10).map { ($0.key, $0.value) })
+        if let data = try? JSONEncoder().encode(reports) { UserDefaults.standard.set(data, forKey: "playback.homePC.reports") }
     }
 
     func forget() throws {
@@ -230,7 +352,14 @@ final class HomePCSettings: ObservableObject {
             throw HomePCError.message("Could not remove the PC credentials from Keychain.")
         }
         enabled = false
-        pairing = nil
+        homePairing = nil
+        useHotspot = false
+        reports = [:]
+        name = "Home PC"
+        hotspotAddress = "192.168.137.1"
+        UserDefaults.standard.removeObject(forKey: "playback.homePC.name")
+        UserDefaults.standard.removeObject(forKey: "playback.homePC.hotspotAddress")
+        UserDefaults.standard.removeObject(forKey: "playback.homePC.reports")
     }
 }
 
@@ -343,6 +472,9 @@ final class HomePCPlayback {
         guard capability.apiVersion == 2, capability.isolatedPlayback == true else {
             throw HomePCError.message("Update the Windows companion for reliable PC playback and seeking.")
         }
+        guard (capability.outputResolutions ?? [1080, 2160]).contains(Int(resolution) ?? 0) else {
+            throw HomePCError.message("Update the Windows companion for 2K output.")
+        }
         let response = try await client.json("/v1/sessions", method: "POST",
             body: ["source": "cached", "episode": episodeID, "resolution": resolution,
                    "playback": UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()])
@@ -362,6 +494,9 @@ final class HomePCPlayback {
         let capability = try await client.json("/v1/status")
         guard capability.apiVersion == 2, capability.isolatedPlayback == true else {
             throw HomePCError.message("Update the Windows companion for A+A HQ playback.")
+        }
+        guard (capability.outputResolutions ?? [1080, 2160]).contains(Int(resolution) ?? 0) else {
+            throw HomePCError.message("Update the Windows companion for 2K output.")
         }
         var body = ["source": source.absoluteString, "resolution": resolution,
                     "playback": UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()]
@@ -414,62 +549,106 @@ struct HomePCSetupView: View {
     @State private var address = ""
     @State private var message: String?
     @State private var isError = false
+    @State private var connectedHost: String?
+    @State private var checkedReplacement = false
     @State private var isChecking = false
     @State private var checkingTask: Task<Void, Never>?
     @State private var isScanning = false
+    @State private var isBenchmarking = false
+    @State private var benchmarkProgress = ""
+    @State private var benchmarkError: String?
+    @State private var benchmarkTask: Task<Void, Never>?
+    private var isBusy: Bool { isChecking || isBenchmarking }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Label("Home PC enhancement · Preview", systemImage: "desktopcomputer")
-                    Text("Your Windows PC enhances episodes and streams them over your home network. Keep it on with the companion running.")
+                    Label("A+A HQ on your PC", systemImage: "desktopcomputer")
+                        .font(.headline)
+                    Text("Your PC enhances the picture. Your iPhone plays the stream. Keep the companion open while watching.")
                         .foregroundStyle(.secondary)
                 }
-                Section {
-                    Button { startScanning() } label: {
-                        Label("Scan PC QR code", systemImage: "qrcode.viewfinder")
-                    }.disabled(isChecking)
-                    SecureField("Private pairing link", text: $link)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("PC IPv4 address (optional)", text: $address)
-                        .keyboardType(.numbersAndPunctuation)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .disabled(isChecking)
-                    Button(settings.pairing == nil ? "Pair PC" : "Replace pairing") { checkConnection(replace: true) }
-                        .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isChecking)
-                    if isChecking { ProgressView("Checking encrypted connection…") }
-                    if let message {
-                        Label(message, systemImage: isError ? "exclamationmark.triangle" : "checkmark.circle")
-                            .foregroundStyle(isError ? Color.red : Color.primary)
-                    }
-                } header: {
-                    Text("Connect your PC")
-                } footer: {
-                    Text("Run Start-Companion.cmd on Windows, then scan its QR code or paste its pairing link here. For a Windows hotspot, enter its PC IPv4 address above. Once paired, use Reconnect at this address to change networks without another QR scan. Pairing stays valid across normal companion restarts. Use a new QR only after resetting pairing or moving to a different PC. Keep the code and link private.")
-                }
-                if let pairing = settings.pairing {
+                if settings.homePairing == nil {
                     Section {
-                        LabeledContent("Address", value: pairing.host)
-                        Toggle("Use Home PC for streamed episodes", isOn: $settings.enabled)
-                        LabeledContent("PC preset", value: "Anime4K A+A HQ")
-                        Picker("PC output", selection: $settings.resolution) {
-                            Text("1080p").tag("1080")
-                            Text("4K · more processing and Wi-Fi bandwidth").tag("2160")
+                        Button { startScanning() } label: { Label("Scan PC QR code", systemImage: "qrcode.viewfinder") }
+                            .disabled(isBusy)
+                        connectionFeedback
+                        DisclosureGroup("Connect with a pairing link") { pairingFields }
+                    } header: { Text("Connect once") } footer: {
+                        Text("Open Start-Companion.cmd on your Windows PC and scan its private QR code. Pairing is remembered across normal PC restarts.")
+                    }
+                } else {
+                    Section("Your PC") {
+                        Label(settings.name, systemImage: "desktopcomputer")
+                        Label(connectedHost == settings.pairing?.host && !isError ? "Connected" : "Saved PC", systemImage: connectedHost == settings.pairing?.host && !isError ? "checkmark.circle.fill" : "link")
+                            .foregroundStyle(connectedHost == settings.pairing?.host && !isError ? Color.green : Color.secondary)
+                        Button("Check connection") { checkConnection(replace: false) }.disabled(isBusy)
+                        connectionFeedback
+                    }
+                    Section {
+                        Toggle("Use Windows hotspot", isOn: $settings.useHotspot).disabled(isBusy)
+                        LabeledContent(settings.useHotspot ? "Hotspot address" : "Home-network address", value: settings.pairing?.host ?? "")
+                            .foregroundStyle(.secondary)
+                    } header: { Text("Connection") } footer: {
+                        Text(settings.useHotspot
+                            ? "Connect your iPhone to the PC’s Windows Mobile Hotspot first. The usual PC address is 192.168.137.1. Your home-network address is kept for switching back."
+                            : "Use your home Wi-Fi with the PC on the same local network. Switching to a hotspot keeps the same secure pairing.")
+                    }
+                    Section {
+                        Toggle("Use PC for streamed episodes", isOn: $settings.enabled)
+                        LabeledContent("Enhancement", value: "Anime4K A+A HQ")
+                        Picker("Output quality", selection: $settings.resolution) {
+                            ForEach(HomePCQuality.allCases) { quality in Text("\(quality.title) · \(quality.rawValue)p").tag(quality.rawValue) }
                         }
-                        Button(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Test connection" : "Reconnect at this address") { checkConnection(replace: false) }.disabled(isChecking)
-                        Button("Forget PC", role: .destructive) {
-                            do { try settings.forget(); message = nil } catch { show(error) }
-                        }.disabled(isChecking)
-                    } header: {
-                        Text("Paired computer")
-                    } footer: {
-                        Text("Changes apply to the next PC session. In the player’s Playback source menu, choose Play enhanced on PC or Save enhanced copy. Original downloads stay intact. Saved enhanced copies work offline without the PC. The PC keeps temporary files only for the current episode, then clears them when you leave or switch episodes.")
+                        if let quality = HomePCQuality(rawValue: settings.resolution) {
+                            Text("\(quality.detail), preserving the video’s aspect ratio.").foregroundStyle(.secondary)
+                        }
+                    } header: { Text("Playback") } footer: {
+                        Text("A+A HQ is the PC preset at every resolution. Quality changes apply to the next episode session. PC episode files are temporary; phone downloads stay intact.")
+                    }
+                    Section {
+                        Button { runBenchmark() } label: { Label("Find best quality", systemImage: "speedometer") }.disabled(isBusy)
+                        if isBenchmarking {
+                            ProgressView(benchmarkProgress)
+                            Button("Cancel test", role: .cancel) { benchmarkTask?.cancel() }
+                        }
+                        if let benchmarkError { Label(benchmarkError, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
+                        if let report = settings.connectionReport { benchmarkResult(report) }
+                    } header: { Text("Connection test") } footer: {
+                        Text("Pause playback before testing. This sends up to 49 MiB of generated data directly from your PC to this iPhone. No internet speed-test service is used. Retest after changing networks or moving farther from the PC.")
+                    }
+                    Section {
+                        DisclosureGroup("Advanced") {
+                            TextField("Different PC IPv4 address", text: $address)
+                                .keyboardType(.numbersAndPunctuation)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            Button("Connect at this address") { checkConnection(replace: false) }
+                                .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+                            // Keep feedback beside the address action as well as the main connection action.
+                            if !checkedReplacement { connectionFeedback }
+                            LabeledContent("Saved home address", value: settings.homePairing?.host ?? "")
+                            LabeledContent("Port", value: String(settings.pairing?.port ?? 47991))
+                            Text("Use another address only if Windows reports a different IP. The QR code sets the port and credentials automatically.")
+                                .foregroundStyle(.secondary)
+                            Divider()
+                            Button { startScanning() } label: { Label("Scan a different PC", systemImage: "qrcode.viewfinder") }.disabled(isBusy)
+                            pairingFields
+                            if checkedReplacement { connectionFeedback }
+                            Button("Forget PC", role: .destructive) {
+                                do { try settings.forget(); message = nil; connectedHost = nil } catch { show(error) }
+                            }.disabled(isBusy)
+                        }
                     }
                 }
             }
             .navigationTitle("Home PC")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .task { if settings.pairing != nil { checkConnection(replace: false) } }
+        .onChange(of: settings.useHotspot) { _, _ in
+            address = ""; message = nil; connectedHost = nil; benchmarkError = nil
+            if settings.pairing != nil { checkConnection(replace: false) }
         }
         .sheet(isPresented: $isScanning) {
             NavigationStack {
@@ -480,8 +659,8 @@ struct HomePCSetupView: View {
                         do {
                             _ = try HomePCPairing(link: scanned)
                             link = scanned
-                            isError = false
-                            message = "QR code scanned. Tap Pair PC to check the connection."
+                            address = ""
+                            checkConnection(replace: true)
                         } catch { show(error) }
                     case .failure(let error): show(error)
                     }
@@ -491,25 +670,67 @@ struct HomePCSetupView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { isScanning = false } } }
                 .safeAreaInset(edge: .bottom) {
-                    Text("Point at the QR code on your PC’s pairing page.")
+                    Text("Point at the private QR code on your PC’s pairing page.")
                         .padding().frame(maxWidth: .infinity).background(.regularMaterial)
                 }
             }
         }
-        .onDisappear { checkingTask?.cancel() }
+        .onDisappear { checkingTask?.cancel(); benchmarkTask?.cancel() }
+    }
+
+    @ViewBuilder private var connectionFeedback: some View {
+        if isChecking { ProgressView("Connecting securely…") }
+        if let message {
+            Label(message, systemImage: isError ? "exclamationmark.triangle" : "checkmark.circle")
+                .foregroundStyle(isError ? Color.red : Color.secondary)
+        }
+    }
+
+    private var pairingFields: some View {
+        Group {
+            SecureField("Private pairing link", text: $link)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button(settings.homePairing == nil ? "Connect to PC" : "Replace paired PC") { checkConnection(replace: true) }
+                .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+        }
+    }
+
+    private func benchmarkResult(_ report: HomePCConnectionReport) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let quality = report.recommended {
+                Label(report.networkOnly ? "Network estimate: \(quality.title)" : "\(quality.title) recommended", systemImage: "checkmark.seal")
+                    .font(.headline)
+                Button(settings.resolution == quality.rawValue ? "\(quality.title) is selected" : "Use \(quality.title)") { settings.resolution = quality.rawValue }
+                    .disabled(settings.resolution == quality.rawValue || isBusy)
+            } else {
+                Label("Limited playback headroom", systemImage: "exclamationmark.triangle").font(.headline)
+                Text("No output passed the safety margin. Full HD is the lightest option. Try a stronger local connection and test again.")
+            }
+            LabeledContent("Lowest transfer speed", value: "\(report.minimumMbps.formatted(.number.precision(.fractionLength(1)))) Mbps")
+            LabeledContent("Average transfer speed", value: "\(report.averageMbps.formatted(.number.precision(.fractionLength(1)))) Mbps")
+            ForEach(HomePCQuality.allCases) { quality in
+                LabeledContent(quality.title, value: report.supports(quality) ? (report.networkOnly ? "Network fits" : "Good fit") : "Low headroom")
+            }
+            if report.networkOnly {
+                Text("PC rendering was not measured. This result estimates the network only.")
+            } else if let quality = report.recommended, let check = report.renderChecks.first(where: { String($0.resolution) == quality.rawValue }) {
+                Text("PC render: \(check.clipSeconds.formatted(.number.precision(.fractionLength(0)))) seconds of video in \(check.renderSeconds.formatted(.number.precision(.fractionLength(1)))) seconds.")
+            }
+            Text("An estimate with spare capacity, using a 24 fps sample. PC load, the video source and more demanding episodes can still cause buffering.")
+                .foregroundStyle(.secondary)
+            Text("Tested \(report.date.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+        }.padding(.vertical, 4)
     }
 
     private func startScanning() {
         checkingTask = Task { @MainActor in
             guard DataScannerViewController.isSupported else {
-                show(HomePCError.message("QR scanning is unavailable on this device. Paste the PC pairing link instead."))
-                return
+                show(HomePCError.message("QR scanning is unavailable on this device. Paste the PC pairing link instead.")); return
             }
             let authorized = await AVCaptureDevice.requestAccess(for: .video)
             guard !Task.isCancelled else { return }
             guard authorized, DataScannerViewController.isAvailable else {
-                show(HomePCError.message("Camera access is unavailable. Allow it in iPhone Settings, or paste the PC pairing link instead."))
-                return
+                show(HomePCError.message("Allow camera access in iPhone Settings, or paste the PC pairing link instead.")); return
             }
             isScanning = true
         }
@@ -517,41 +738,65 @@ struct HomePCSetupView: View {
 
     private func show(_ error: Error) {
         isError = true
-        message = (error as? HomePCError)?.errorDescription ?? "Could not reach the PC. Check its pairing link, companion, private-network firewall access, and that both devices are on the same home network."
+        connectedHost = nil
+        message = (error as? HomePCError)?.errorDescription ?? (settings.useHotspot
+            ? "Could not reach the hotspot. Turn on Windows Mobile Hotspot and connect this iPhone to it. Check Advanced if Windows shows a different IP."
+            : "Could not reach your PC. Keep the companion open and both devices on the same local network.")
     }
 
     private func checkConnection(replace: Bool) {
-        isChecking = true
-        message = nil
+        checkingTask?.cancel()
+        checkedReplacement = replace
+        isChecking = true; message = nil; connectedHost = nil
         checkingTask = Task { @MainActor in
             defer { isChecking = false }
             do {
                 let base: HomePCPairing
                 if replace { base = try HomePCPairing(link: link) }
-                else if let saved = settings.pairing { base = saved }
+                else if let saved = settings.homePairing { base = saved }
                 else { return }
-                let enteredAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
-                let pairing = enteredAddress.isEmpty ? base : try base.atAddress(enteredAddress)
-                let response = try await HomePCClient(pairing: pairing).json("/v1/status")
+                let entered = address.trimmingCharacters(in: .whitespacesAndNewlines)
+                let candidate = replace ? base : try base.connection(useHotspot: settings.useHotspot, hotspotAddress: settings.hotspotAddress)
+                let pairing = entered.isEmpty ? candidate : try candidate.atAddress(entered)
+                let response = try await HomePCClient(pairing: pairing).json("/v1/status", timeout: 10)
                 try Task.checkCancellation()
                 guard response.version == 1, response.apiVersion == 2, ["nvidia-anime4k", "software-test"].contains(response.mode ?? "") else {
-                    throw HomePCError.message("This companion version is incompatible. Update the Windows companion.")
+                    throw HomePCError.message("Update the Windows companion to connect.")
                 }
-                if replace || pairing != settings.pairing { try settings.pair(pairing) }
-                if replace { link = "" }
-                address = ""
-                isError = false
-                message = response.mode == "software-test"
-                    ? "Connected in software test mode. Anime4K and NVIDIA enhancement are disabled on the PC."
-                    : "Connected to \(response.name ?? "Home PC"). Anime4K A+A HQ is ready."
-                if response.temporaryCache != true {
-                    message = (message ?? "Connected.") + " Update the Windows companion to clear temporary episode files after playback."
+                if replace {
+                    let routes = try pairing.routes(homeAddress: response.homeAddress, hotspotAddress: settings.hotspotAddress)
+                    try settings.pair(routes.home, name: response.name)
+                    settings.useHotspot = routes.usesHotspot
+                    if routes.usesHotspot { try settings.setAddress(pairing.host) }
+                    link = ""
+                } else if !entered.isEmpty {
+                    try settings.setAddress(entered)
+                } else if base.host == settings.hotspotAddress || base.host == "192.168.137.1" {
+                    // Migrate a hotspot address saved by the old manual reconnect UI, without rescanning.
+                    let routes = try base.routes(homeAddress: response.homeAddress, hotspotAddress: settings.hotspotAddress)
+                    try settings.pair(routes.home, name: response.name)
+                    settings.useHotspot = routes.usesHotspot
+                    if routes.usesHotspot { try settings.setAddress(base.host) }
                 }
-                if response.persistentPairing != true {
-                    message = (message ?? "Connected.") + " Update the Windows companion to keep pairing across restarts."
-                }
+                address = ""; isError = false; connectedHost = pairing.host
+                message = response.mode == "software-test" ? "Connected in software test mode. NVIDIA enhancement is disabled." : "Secure connection ready. A+A HQ is the default."
+                if response.connectionBenchmark != true || response.persistentPairing != true || response.temporaryCache != true { message = (message ?? "") + " Update the companion for saved pairing, temporary episode files, 2K and connection tests." }
             } catch is CancellationError { }
-            catch { show(error) }
+            catch { if !Task.isCancelled { show(error) } }
+        }
+    }
+
+    private func runBenchmark() {
+        guard let pairing = settings.pairing else { return }
+        isBenchmarking = true; benchmarkError = nil; benchmarkProgress = "Connecting to your PC…"
+        benchmarkTask = Task { @MainActor in
+            defer { isBenchmarking = false }
+            do {
+                let result = try await HomePCClient(pairing: pairing).benchmark { benchmarkProgress = $0 }
+                try Task.checkCancellation()
+                settings.saveReport(result, pairing: pairing)
+            } catch is CancellationError { }
+            catch { if !Task.isCancelled { benchmarkError = (error as? HomePCError)?.errorDescription ?? "Connection test interrupted. Pause playback, check Wi-Fi and try again." } }
         }
     }
 }
@@ -689,7 +934,7 @@ struct HomePCSaveView: View {
                         throw HomePCError.message(status.exportError ?? "The PC could not finish this copy.")
                     }
                     progress = (status.exportProgress ?? 0) * 0.9
-                    message = "PC: A+A HQ \(playback.resolution == "2160" ? "4K" : "1080p") · \(Int((status.exportProgress ?? 0) * 100))%"
+                    message = "PC: A+A HQ \(HomePCQuality.title(for: playback.resolution)) · \(Int((status.exportProgress ?? 0) * 100))%"
                     if status.exportStatus == "ready" {
                         message = "Transferring and verifying the enhanced copy…"
                         let file = try await playback.client.download(id: playback.id)

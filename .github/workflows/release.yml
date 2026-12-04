@@ -102,13 +102,15 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
           IPA_PATH: Build/Unsigned/AnimeCloud-${{ steps.release.outputs.tag }}-unsigned.ipa
           RELEASE_NOTES: |
-            Download the unsigned IPA for LiveContainer or another compatible sideloading tool. Update both the phone app and Windows companion.
+            Download the unsigned IPA for LiveContainer or another compatible sideloading tool. Update both the iPhone app and Windows companion for connection testing and 2K output. Existing saved pairing remains valid.
 
-            PC episode files are now temporary: sources, video ranges, sections and exports are removed when the episode session closes or is replaced. Startup removes leftover episode folders. Phone originals, saved enhanced phone copies, pairing and logs are preserved. The app now explains this storage policy. Cleanup is limited to app-created episode folders; a locked file is retried on the next session/startup.
+            Home PC setup now connects automatically after one QR scan. A Windows hotspot toggle uses 192.168.137.1 while retaining the home-network address and secure pairing. Manual address/port details and pairing replacement move under Advanced. Connection feedback and benchmark results stay beside their actions.
 
-            Failed preparation now logs the captured FFprobe/subprocess error output, with private video links redacted, so errors such as Windows file permissions can be diagnosed directly. Normal companion restarts keep your existing pairing. On-demand source fetching, A+A HQ quality, 1080p/4K settings and link-only phone requests remain unchanged.
+            Full HD, 2K (QHD/1440p) and 4K all use Anime4K A+A HQ. The new Find best quality action measures encrypted PC-to-phone transfer speed using three bounded samples and combines the slowest sample with the PC’s startup A+A HQ render timings. Recommendations include network/render headroom; missing render data is labelled network-only. Home and hotspot results are saved separately. Use the recommendation explicitly to change the next episode’s quality.
 
-            Extract the complete companion ZIP and run Companion/Start-Companion.cmd. Keep the PC on and reachable on the same network. Press I in its terminal to refresh network/hotspot addresses. Persistent diagnostics are at %LOCALAPPDATA%\AnimeCloud\logs\companion.log. Verify downloads with the accompanying .sha256 files.
+            The test sends at most 48.5 MiB of generated LAN data, without reading episodes or contacting a public speed-test service. Pause playback first. Synthetic timings and a short network test cannot guarantee sustained playback; the video server, PC load and source frame rate can still cause buffering. Original phone downloads, saved pairing, A+A HQ quality and temporary PC-cache cleanup are preserved.
+
+            Extract the complete companion ZIP and run Companion/Start-Companion.cmd on a Windows NVIDIA PC. Keep it awake and on the same local network. Verify downloads with the accompanying .sha256 files.
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${IPA_PATH}" "${IPA_PATH}.sha256" Build/Unsigned/source.json Build/Unsigned/AnimeCloud-HomePC.zip Build/Unsigned/AnimeCloud-HomePC.zip.sha256 --clobber

@@ -728,7 +728,7 @@ struct PlayerSheet: View {
                         .background(.regularMaterial, in: Capsule())
                         .allowsHitTesting(false)
                 } else if usesHomePC, player != nil {
-                    Label("Home PC · A+A HQ · \(homePCSession?.resolution == "2160" ? "4K" : "1080p")", systemImage: "desktopcomputer")
+                    Label("Home PC · A+A HQ · \(HomePCQuality.title(for: homePCSession?.resolution ?? "1080"))", systemImage: "desktopcomputer")
                         .font(.caption.weight(.semibold)).padding(8)
                         .background(.regularMaterial, in: Capsule())
                         .allowsHitTesting(false)

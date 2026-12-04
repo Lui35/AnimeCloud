@@ -35,6 +35,8 @@ from source_cache import SourceCache, RangeNotSupported
 
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
+OUTPUT_PROFILES = {1080: (12, 20), 1440: (18, 30), 2160: (24, 40)}
+BENCHMARK_SIZES = (524288, 2097152, 8388608, 16777216)
 SEGMENT_SECONDS = 6
 MAX_SOURCE_BYTES = 1024 ** 3
 MAX_CACHE_BYTES = 8 * 1024 ** 3
@@ -234,9 +236,9 @@ input{box-sizing:border-box;width:100%;font:16px monospace;padding:14px;backgrou
 input:focus{outline:3px solid #8ebaff}label{display:block;margin:24px 0 8px}
 </style><main><p>ANIMECLOUD · HOME PC</p><h1>Connect your iPhone</h1>
 <p>On the same home network, open <strong>You → Home PC enhancement → Scan PC QR code</strong>.
-Point your phone at this code, then tap <strong>Pair PC</strong>.</p>
+Scan this code once. The app checks the secure connection and remembers your PC automatically.</p>
 <div class="qr" role="img" aria-label="Private PC pairing QR code">''' + svg + '''</div>
-<p>Using a Windows hotspot? In the phone app, enter the PC hotspot IPv4 address in the optional PC address field. An already paired phone can reconnect at another address without scanning again.
+<p>Using Windows Mobile Hotspot? Connect the iPhone to it and turn on <strong>Use Windows hotspot</strong> in the app. Its usual PC address is 192.168.137.1. Different addresses can be set under Advanced without rescanning.
 Keep the companion terminal open and this PC awake while watching.
 Normal companion restarts keep this pairing valid. Reset pairing only to revoke phone access.</p>
 <label for="pairing">Or copy the private pairing link</label><input id="pairing" readonly value="'''
@@ -373,6 +375,11 @@ def probe(ffprobe, source, resolution=1080):
     return duration, max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2)
 
 
+def output_profile(width, height):
+    resolution = 2160 if width > 2560 or height > 1440 else 1440 if width > 1920 or height > 1080 else 1080
+    return OUTPUT_PROFILES[resolution]
+
+
 def segment_command(ffmpeg, source, output, index, duration, width, height, software, start=None):
     start = index * SEGMENT_SECONDS if start is None else start
     command = [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y']
@@ -382,10 +389,11 @@ def segment_command(ffmpeg, source, output, index, duration, width, height, soft
     if software:
         command += ['-vf', f'scale={width}:{height},setsar=1', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20']
     else:
+        target_mbps, max_mbps = output_profile(width, height)
         command += ['-vf', f'format=yuv420p,hwupload,libplacebo=w={width}:h={height}:custom_shader_path=anime4k.glsl,'
                     'hwdownload,format=yuv420p,setsar=1',
-                    '-c:v', 'h264_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', '17', '-b:v', '24M' if height > 1080 else '12M',
-                    '-maxrate', '40M' if height > 1080 else '20M', '-bufsize', '80M' if height > 1080 else '40M']
+                    '-c:v', 'h264_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', '17', '-b:v', f'{target_mbps}M',
+                    '-maxrate', f'{max_mbps}M', '-bufsize', f'{max_mbps * 2}M']
     # Keep the source frame grid and global timestamps; never restart an audio encoder here.
     command += ['-pix_fmt', 'yuv420p', '-bf', '0', '-fps_mode', 'passthrough', '-an',
                 '-output_ts_offset', str(1 + start),
@@ -803,7 +811,7 @@ class Session:
                     return
                 # Reserve a bounded output budget before starting a full-episode encoder.
                 needed = (sum(p.stat().st_size for p in self.stream_directory.glob('*.ts'))
-                          if reuse_segments or cached else math.ceil(self.duration * (5000000 if self.height > 1080 else 2500000)))
+                          if reuse_segments or cached else math.ceil(self.duration * (output_profile(self.width, self.height)[1] * 125000 + 32000)))
                 used = sum(p.stat().st_size for p in self.directory.rglob('*') if p.is_file())
                 if used + needed > MAX_CACHE_BYTES:
                     raise ValueError('This export would exceed the 8 GiB episode storage limit. Try 1080p.')
@@ -907,6 +915,10 @@ class Companion:
         self.library = (library or cache / 'library').expanduser().resolve()
         self.library.mkdir(parents=True, exist_ok=True)
         self.progressive = not software
+        self.home_address = None
+        self.render_benchmarks = []
+        self.benchmark_lock = threading.Lock()
+        self.benchmark_payload = os.urandom(BENCHMARK_SIZES[0])
         self.render_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
         self.session = None
@@ -969,7 +981,32 @@ class Handler(BaseHTTPRequestHandler):
             return
         app = self.server.app
         if self.path == '/v1/status':
-            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True, 'temporaryCache': True})
+            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True, 'temporaryCache': True, 'outputResolutions': list(OUTPUT_PROFILES), 'connectionBenchmark': True, 'renderBenchmarks': app.render_benchmarks, 'homeAddress': app.home_address})
+            return
+        benchmark = re.fullmatch(r'/v1/benchmark/bytes/([0-9]{1,8})', self.path)
+        if benchmark:
+            size = int(benchmark[1])
+            if size not in BENCHMARK_SIZES:
+                self.reply(400, {'error': 'Unsupported connection-test size.'})
+                return
+            if not app.benchmark_lock.acquire(blocking=False):
+                self.reply(409, {'error': 'Another connection test is running. Try again shortly.'})
+                return
+            try:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(size))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                started = time.monotonic()
+                for _ in range(size // len(app.benchmark_payload)):
+                    if time.monotonic() - started > 12: break
+                    self.wfile.write(app.benchmark_payload)
+            except OSError:
+                pass  # A cancelled phone test must release the transfer slot.
+            finally:
+                app.benchmark_lock.release()
             return
         match = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)(?:/(index\.m3u8|\d+\.ts|enhanced\.mp4))?', self.path)
         with app.lock:
@@ -1051,7 +1088,7 @@ class Handler(BaseHTTPRequestHandler):
             playback = body.get('playback')
             if playback is not None and (not isinstance(playback, str) or not re.fullmatch('[0-9a-f]{32}', playback)):
                 raise ValueError('Invalid playback identity.')
-            if resolution not in (1080, 2160) or (episode is not None and (not isinstance(episode, str) or not 1 <= len(episode) <= 512)):
+            if resolution not in OUTPUT_PROFILES or (episode is not None and (not isinstance(episode, str) or not 1 <= len(episode) <= 512)):
                 raise ValueError('Invalid episode or resolution.')
             if source == 'upload':
                 if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
@@ -1144,14 +1181,18 @@ def default_address():
 def hardware_check(ffmpeg, cache):
     source = cache / 'check.mp4'
     output = cache / 'check.ts'
+    results = []
     try:
         subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=24',
                         '-t', '6', '-c:v', 'mpeg4', str(source)], capture_output=True, timeout=30, check=True)
-        for width, height in ((1920, 1080), (3840, 2160)):
+        for width, height in ((1920, 1080), (2560, 1440), (3840, 2160)):
             started = time.monotonic()
             subprocess.run(segment_command(ffmpeg, source, output, 0, 6, width, height, False),
                            cwd=cache, capture_output=True, timeout=180, check=True)
-            print(f'A+A HQ {height}p 6-second synthetic 1080p clip processed in {time.monotonic() - started:.1f}s (includes shader startup; test real episodes too).', flush=True)
+            elapsed = time.monotonic() - started
+            results.append({'resolution': height, 'clipSeconds': 6, 'renderSeconds': elapsed, 'outputBytes': output.stat().st_size})
+            print(f'A+A HQ {height}p 6-second synthetic 1080p clip processed in {elapsed:.1f}s (includes shader startup; test real episodes too).', flush=True)
+        return results
     except subprocess.SubprocessError:
         raise ValueError('The NVIDIA + Anime4K smoke check failed. Update NVIDIA drivers and verify FFmpeg has working Vulkan, libplacebo and h264_nvenc support.') from None
     finally:
@@ -1193,13 +1234,16 @@ def main():
             parser.error('FFmpeg must include libplacebo and h264_nvenc. See README.md.')
     with tempfile.TemporaryDirectory(prefix='animecloud-pc-') as temporary:
         cache = Path(temporary)
+        render_benchmarks = []
         if not args.software_test:
             write_shader(cache)
             try:
-                hardware_check(args.ffmpeg, cache)
+                render_benchmarks = hardware_check(args.ffmpeg, cache)
             except ValueError as error:
                 parser.error(str(error))
         app = Companion(args.ffmpeg, args.ffprobe, cache, args.software_test, args.library)
+        app.home_address = args.host
+        app.render_benchmarks = render_benchmarks
         server = ThreadingHTTPServer((bind_host, args.port), Handler)
         app.clear_library()
         cert_path, key_path, fingerprint, token = saved_identity(args.library.parent / "pairing", args.reset_pairing)
@@ -1212,7 +1256,7 @@ def main():
         server.socket = context.wrap_socket(server.socket, server_side=True)
         pairing = 'animecloud-pc://pair?' + urlencode(dict(host=args.host, port=args.port, fingerprint=fingerprint, token=app.token))
         print('\nAnimeCloud Home PC — experimental ' + ('SOFTWARE TRANSPORT TEST' if args.software_test else 'NVIDIA + Anime4K A+A HQ'))
-        print(f'Persistent PC library: {app.library} (20 GiB limit)')
+        print(f'Temporary episode files: {app.library} (20 GiB safety limit)')
         print('Keep this window open. Pairing is saved across normal restarts.\n')
         print('On iPhone: You → Home PC enhancement → paste this private pairing link:\n')
         print(pairing + '\n', flush=True)
