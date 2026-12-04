@@ -797,7 +797,6 @@ struct PlayerSheet: View {
         }
         .task(id: "\(episode.id)|\(assetDuration)|\(introSkipEnabled)|\(String(describing: player.map(ObjectIdentifier.init)))") {
             introSkip = nil
-            outroSkip = nil
             introSkipPrepared = false
             introPreparationMessage = nil
             // Session assignment precedes bridge readiness; wait for its actual player.
@@ -819,6 +818,10 @@ struct PlayerSheet: View {
                     introPreparationMessage = error.localizedDescription
                 }
             }
+        }
+        .task(id: "\(episode.id)|\(assetDuration)|\(String(describing: player.map(ObjectIdentifier.init)))") {
+            outroSkip = nil
+            guard let playbackPlayer = player, assetDuration > 0, let number = episode.episodeNumber else { return }
             let ending = await IntroSkipService.shared.outro(anime: anime, episode: number, duration: assetDuration,
                 linkedAniListID: model.aniList.linkedMediaID(for: anime.id))
             guard !Task.isCancelled, player === playbackPlayer else { return }
