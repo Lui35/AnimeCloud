@@ -312,6 +312,34 @@ final class HomePCTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(100))
         }
         XCTAssertGreaterThan(player.currentTime().seconds, 12.2, "Prepared intro skip must cross the next section without the PC session.")
+
+        // Next episode can have exactly the same duration. Its session exists
+        // before its local bridge, so intro preparation must follow player setup.
+        let next = try await HomePCPlayback.create(source: URL(string: "https://example.invalid/sample.mp4")!, pairing: pairing, episodeID: "next-intro-fixture", resolution: "1440")
+        defer { next.stop() }
+        do {
+            try await next.prepareIntroSkip(at: 10)
+            XCTFail("An assigned session alone is not ready for intro preparation.")
+        } catch is CancellationError { /* The player must be prepared first. */ }
+        let nextURL = try await next.prepare()
+        let nextAsset = AVURLAsset(url: nextURL)
+        let nextDuration = try await nextAsset.load(.duration).seconds
+        XCTAssertEqual(nextDuration, duration, accuracy: 0.01)
+        let nextPlayer = AVPlayer(playerItem: AVPlayerItem(asset: nextAsset))
+        defer { nextPlayer.pause(); nextPlayer.replaceCurrentItem(with: nil) }
+        nextPlayer.play()
+        for _ in 0..<150 {
+            if nextPlayer.currentTime().seconds > 0.2 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try await next.prepareIntroSkip(at: 10)
+        let nextSkip = await nextPlayer.seek(to: CMTime(seconds: 10, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        XCTAssertTrue(nextSkip)
+        for _ in 0..<150 {
+            if nextPlayer.currentTime().seconds > 12.2 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertGreaterThan(nextPlayer.currentTime().seconds, 12.2, "The same-duration next episode must prepare its own intro skip without closing the player sheet.")
     }
     @MainActor
     func testEnhancedCopyPreservesOriginalAndSurvivesReload() throws {

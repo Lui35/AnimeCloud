@@ -793,16 +793,18 @@ struct PlayerSheet: View {
             guard player == nil else { return }
             await preparePlayback(requestID: retryToken)
         }
-        .task(id: "\(episode.id)|\(assetDuration)|\(introSkipEnabled)|\(homePCSession?.id ?? "original")") {
+        .task(id: "\(episode.id)|\(assetDuration)|\(introSkipEnabled)|\(String(describing: player.map(ObjectIdentifier.init)))") {
             introSkip = nil
             introSkipPrepared = false
             introPreparationMessage = nil
-            guard introSkipEnabled, assetDuration > 0, let number = episode.episodeNumber else { return }
+            // Session assignment precedes bridge readiness; wait for its actual player.
+            guard introSkipEnabled, let playbackPlayer = player, assetDuration > 0, let number = episode.episodeNumber else { return }
+            let session = homePCSession
             let interval = await IntroSkipService.shared.intro(anime: anime, episode: number, duration: assetDuration,
                 linkedAniListID: model.aniList.linkedMediaID(for: anime.id))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, player === playbackPlayer else { return }
             introSkip = interval
-            if usesHomePC, let interval, let session = homePCSession {
+            if usesHomePC, let interval, let session {
                 introPreparationMessage = "Preparing post-intro video…"
                 do {
                     try await session.prepareIntroSkip(at: interval.end)
