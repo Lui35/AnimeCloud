@@ -268,6 +268,8 @@ struct HomePCResponse: Decodable {
     var persistentPairing: Bool?
     var temporaryCache: Bool?
     var nextEpisodePreload: Bool?
+    var introSeekPreparation: Bool?
+    var segmentSeconds: Double?
     var homeAddress: String?
     var connectionBenchmark: Bool?
     var outputResolutions: [Int]?
@@ -397,6 +399,7 @@ final class HomePCMediaBridge: @unchecked Sendable {
     private var pending = [UUID: Task<Void, Never>]()
     private var connections = [UUID: NWConnection]()
     private var stopped = false
+    private var preparedMedia = [String: Data]()
     var failureMessage: String? { errorLock.withLock { upstreamError } }
     private var listener: NWListener?
 
@@ -474,7 +477,10 @@ final class HomePCMediaBridge: @unchecked Sendable {
                     guard let self else { connection.cancel(); return }
                     defer { _ = self.errorLock.withLock { self.pending.removeValue(forKey: id) } }
                     do {
-                        let (body, kind) = try await self.client.media(path)
+                        let cached = self.errorLock.withLock { self.preparedMedia[filename] }
+                        let body: Data, kind: String
+                        if let cached { body = cached; kind = "video/mp2t" }
+                        else { (body, kind) = try await self.client.media(path) }
                         let response = "HTTP/1.1 200 OK\r\nContent-Type: \(kind)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
                         var data = Data(response.utf8)
                         if !headOnly { data.append(body) }
@@ -491,6 +497,52 @@ final class HomePCMediaBridge: @unchecked Sendable {
         }
     }
 
+    func prepareIntroSeek(at time: Double) async throws {
+        try Task.checkCancellation()
+        guard !errorLock.withLock({ stopped }) else { throw CancellationError() }
+        let capability = try await client.json("/v1/status")
+        guard capability.introSeekPreparation == true else {
+            throw HomePCError.message("Update the companion to prepare intro skips.")
+        }
+        let status = try await client.json("/v1/sessions/\(sessionID)")
+        guard let seconds = status.segmentSeconds, seconds.isFinite, (1...10).contains(seconds),
+              let duration = status.duration, duration.isFinite, duration > 0, duration <= 14400,
+              time.isFinite, time >= 0, time < duration else {
+            throw HomePCError.message("The PC could not locate the end of the intro.")
+        }
+        let first = Int(time / seconds)
+        let count = Int(ceil(duration / seconds))
+        let deadline = ProcessInfo.processInfo.systemUptime + 60
+        var prepared = [String: Data]()
+        var bytes = 0
+        for index in first..<min(first + 2, count) {
+            while true {
+                try Task.checkCancellation()
+                guard !errorLock.withLock({ stopped }) else { throw CancellationError() }
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { throw HomePCError.message("Post-intro video is not ready yet.") }
+                let (body, kind) = try await client.request("/v1/sessions/\(sessionID)/intro/\(index).ts", timeout: min(20, remaining))
+                if kind.hasPrefix("video/mp2t") {
+                    bytes += body.count
+                    guard !body.isEmpty, bytes <= 80 * 1024 * 1024 else {
+                        throw HomePCError.message("The prepared intro skip exceeds the phone buffer limit.")
+                    }
+                    prepared["\(index).ts"] = body
+                    break
+                }
+                guard (try? JSONDecoder().decode(HomePCResponse.self, from: body).status) == "waiting" else {
+                    throw HomePCError.message("The PC could not prepare the intro skip.")
+                }
+                try await Task.sleep(for: .seconds(1))
+            }
+        }
+        try Task.checkCancellation()
+        try errorLock.withLock {
+            guard !stopped else { throw CancellationError() }
+            preparedMedia = prepared
+        }
+    }
+
     private func finish(_ id: UUID) {
         let work = errorLock.withLock { (connections.removeValue(forKey: id), pending.removeValue(forKey: id)) }
         work.0?.cancel()
@@ -503,6 +555,7 @@ final class HomePCMediaBridge: @unchecked Sendable {
             let work = (Array(connections.values), Array(pending.values))
             connections.removeAll()
             pending.removeAll()
+            preparedMedia.removeAll()
             return work
         }
         listener?.cancel()
@@ -581,6 +634,11 @@ final class HomePCPlayback {
             try await Task.sleep(for: .seconds(2))
         }
         throw HomePCError.message("PC preparation timed out. Try original playback.")
+    }
+
+    func prepareIntroSkip(at time: Double) async throws {
+        guard !stopped, let bridge else { throw CancellationError() }
+        try await bridge.prepareIntroSeek(at: time)
     }
 
     func preloadNext(source: URL, episodeID: String) async throws {

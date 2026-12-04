@@ -125,6 +125,27 @@ final class HomePCTests: XCTestCase {
         XCTAssertGreaterThan(fallback?.end ?? 0, fallback?.start ?? 0)
     }
 
+    func testPreparedIntroSectionsAreServedLocallyWithoutAnotherPCTransfer() async throws {
+        IntroMediaProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [IntroMediaProtocol.self]
+        let client = HomePCClient(pairing: try HomePCPairing(link: link()), configuration: configuration)
+        let bridge = HomePCMediaBridge(client: client, sessionID: String(repeating: "a", count: 64))
+        let url = try await bridge.start()
+        defer { bridge.stop() }
+        try await bridge.prepareIntroSeek(at: 8)
+        let count = IntroMediaProtocol.paths.count
+        let segment = url.deletingLastPathComponent().appendingPathComponent("1.ts")
+        let body = try await URLSession.shared.data(from: segment).0
+        XCTAssertEqual(body, Data("prepared-video".utf8))
+        XCTAssertEqual(IntroMediaProtocol.paths.count, count, "The skip target must already be on the phone")
+        XCTAssertTrue(IntroMediaProtocol.paths.contains { $0.hasSuffix("/intro/1.ts") })
+        XCTAssertTrue(IntroMediaProtocol.paths.contains { $0.hasSuffix("/intro/2.ts") })
+        bridge.stop()
+        do { try await bridge.prepareIntroSeek(at: 8); XCTFail("Closed bridge must not warm more video") }
+        catch { XCTAssertEqual(IntroMediaProtocol.paths.count, count) }
+    }
+
     func testPairingAcceptsPrivateAddressesAndRejectsMalformedOrPublicLinks() throws {
         for host in ["192.168.1.12", "10.0.0.2", "172.16.0.1", "172.31.255.254", "127.0.0.1"] {
             let pairing = try HomePCPairing(link: " \n" + link(host: host) + "\n")
@@ -278,6 +299,19 @@ final class HomePCTests: XCTestCase {
         let backwardSeek = await player.seek(to: CMTime(seconds: 2, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         XCTAssertTrue(backwardSeek)
         XCTAssertEqual(player.currentTime().seconds, 2, accuracy: 0.2)
+        // Prepare real HLS sections on the phone, then cross their boundary
+        // with the remote session closed: the skip must not need another fetch.
+        player.pause()
+        try await playback.prepareIntroSkip(at: 10)
+        _ = try await client.request("/v1/sessions/\(playback.id)", method: "DELETE")
+        let preparedSeek = await player.seek(to: CMTime(seconds: 10, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        XCTAssertTrue(preparedSeek)
+        player.play()
+        for _ in 0..<150 {
+            if player.currentTime().seconds > 12.2 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertGreaterThan(player.currentTime().seconds, 12.2, "Prepared intro skip must cross the next section without the PC session.")
     }
     @MainActor
     func testEnhancedCopyPreservesOriginalAndSurvivesReload() throws {
@@ -560,6 +594,28 @@ private final class IntroFixtureProtocol: URLProtocol, @unchecked Sendable {
             }
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type":"application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+private final class IntroMediaProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var recorded = [String]()
+    static var paths: [String] { lock.withLock { recorded } }
+    static func reset() { lock.withLock { recorded = [] } }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let path = request.url!.path
+        Self.lock.withLock { Self.recorded.append(path) }
+        let body: String, mime: String
+        if path == "/v1/status" { body = #"{"introSeekPreparation":true}"#; mime = "application/json" }
+        else if path.contains("/intro/") { body = "prepared-video"; mime = "video/mp2t" }
+        else { body = #"{"duration":18,"segmentSeconds":6}"#; mime = "application/json" }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type":mime])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)

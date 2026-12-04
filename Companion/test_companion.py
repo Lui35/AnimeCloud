@@ -190,6 +190,32 @@ class CompanionTests(unittest.TestCase):
             self.assertFalse(current.directory.exists())
             self.assertFalse(warm.directory.exists())
 
+    def test_intro_warming_yields_to_playback_and_kills_timed_out_work(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = pc.Companion('ffmpeg', 'ffprobe', Path(temporary), software=True)
+            session = pc.Session(app, 'upload', episode='intro-priority')
+            session.status, session.duration = 'ready', 60
+            session.source.write_bytes(b'fixture')
+            self.assertFalse(session.warm_has_headroom())
+            with self.assertRaises(pc.WarmBusy): session.segment(7, warming=True)
+            session.prefetch_anchor, session.prefetch_ready = 0, True
+            for index in (1, 2, 3): (session.stream_directory / f'{index}.ts').write_bytes(b'cached')
+            self.assertTrue(session.warm_has_headroom())
+            original_popen = subprocess.Popen
+            processes = []
+            def popen(*args, **kwargs):
+                process = original_popen(*args, **kwargs)
+                processes.append(process)
+                return process
+            with patch.object(pc, 'WARM_SECONDS', .02), patch.object(pc, 'segment_command',
+                    return_value=[sys.executable, '-c', 'import time; time.sleep(30)']), patch.object(pc.subprocess, 'Popen', side_effect=popen):
+                with self.assertRaises(pc.WarmBusy): session.segment(7, warming=True)
+            self.assertTrue(processes)
+            self.assertTrue(all(process.poll() is not None for process in processes))
+            self.assertEqual(session.prefetch_anchor, 0, 'Intro warming must not redirect ordinary look-ahead')
+            self.assertFalse((session.stream_directory / '7.ts').exists())
+            session.stop()
+
     def test_metadata_failure_logs_stderr_without_private_links(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -522,12 +548,19 @@ class CompanionTests(unittest.TestCase):
                 self.assertIn(b'#EXT-X-ENDLIST', playlist)
                 self.assertNotIn(b'#EXT-X-DISCONTINUITY', playlist)
                 self.assertIn(b'#EXTINF:2.000000,', playlist)
+                self.assertTrue(capabilities['introSeekPreparation'])
+                self.assertEqual(request(path + '/intro/2.ts')[0], 202)
+                self.assertIsNone(app.session.prefetch_anchor)
                 # Seek to the last segment before generating the first.
                 status, last = request(path + '/2.ts')
                 self.assertEqual(status, 200)
                 self.assertGreater(len(last), 188)
                 self.assertFalse((app.session.stream_directory / '0.ts').exists())
                 self.assertEqual(request(path + '/2.ts')[1], last)
+                anchor = app.session.prefetch_anchor
+                self.assertEqual(request(path + '/intro/2.ts')[1], last)
+                self.assertEqual(app.session.prefetch_anchor, anchor)
+
                 status, first = request(path + '/0.ts')
                 self.assertEqual(status, 200)
                 chunk = root / 'check.ts'

@@ -38,6 +38,7 @@ PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
 OUTPUT_PROFILES = {1080: (12, 20), 1440: (18, 30), 2160: (24, 40)}
 BENCHMARK_SIZES = (524288, 2097152, 8388608, 16777216)
 SEGMENT_SECONDS = 6
+WARM_SECONDS = 8
 MAX_SOURCE_BYTES = 1024 ** 3
 MAX_CACHE_BYTES = 8 * 1024 ** 3
 MAX_LIBRARY_BYTES = 20 * 1024 ** 3
@@ -419,6 +420,10 @@ def export_command(ffmpeg, source, output, duration, width, height, software, pr
     return command
 
 
+class WarmBusy(ValueError):
+    pass
+
+
 class Session:
     def __init__(self, app, source_url, episode=None, resolution=1080, digest=None, playback=None, preloading=False):
         self.app = app
@@ -608,7 +613,15 @@ class Session:
             raise ValueError("Segment exceeds the prototype size limit.")
         return data
 
-    def segment(self, index, exporting=False, prefetch_anchor=None):
+    def warm_has_headroom(self):
+        anchor = self.prefetch_anchor
+        if anchor is None or not self.prefetch_ready:
+            return False
+        following = min(3, math.ceil(self.duration / self.segment_seconds - 1e-9) - anchor - 1)
+        return following > 0 and all((self.stream_directory / f'{index}.ts').exists()
+            for index in range(anchor + 1, anchor + 1 + following))
+
+    def segment(self, index, exporting=False, prefetch_anchor=None, warming=False):
         if self.status != 'ready' or not 0 <= index < math.ceil(self.duration / self.segment_seconds - 1e-9):
             raise ValueError('Segment is not available.')
         if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
@@ -618,7 +631,16 @@ class Session:
         if target.exists():
             LOGGER.debug('[%s] Cached section %s.', self.id[:8], index)
             return None if prefetch_anchor is not None else self.read_segment(target)
+        if warming and (self.export_status == 'rendering' or not self.warm_has_headroom()):
+            raise WarmBusy('Current playback has priority.')
+        deadline = None
+        def timeout(limit):
+            return limit if deadline is None else max(.01, min(limit, deadline - time.monotonic()))
         with self.lock, self.app.render_lock, keep_awake():
+            if warming and (self.export_status == 'rendering' or not self.warm_has_headroom()):
+                raise WarmBusy('Current playback has priority.')
+            if warming:
+                deadline = time.monotonic() + WARM_SECONDS
             # A seek replaces queued look-ahead before it can claim GPU work.
             if prefetch_anchor is not None and (self.prefetch_anchor != prefetch_anchor or not self.prefetch_ready):
                 return None
@@ -646,7 +668,7 @@ class Session:
                     if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
                         process.terminate()
                     try:
-                        process.wait(timeout=90)
+                        process.wait(timeout=timeout(90))
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
@@ -677,7 +699,7 @@ class Session:
                                 try:
                                     if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
                                         audio_process.terminate()
-                                    audio_process.wait(timeout=60)
+                                    audio_process.wait(timeout=timeout(60))
                                     if audio_process.returncode:
                                         log_process_error('On-demand audio failed', audio_log)
                                         raise subprocess.CalledProcessError(audio_process.returncode, audio_command)
@@ -696,15 +718,17 @@ class Session:
                                    '-protocol_whitelist', 'file', '-f', 'mpegts', '-i', str(video),
                                    '-protocol_whitelist', 'file', '-f', 'mpegts', '-i', str(audio), '-map', '0:v:0', '-map', '1:a:0',
                                    '-c', 'copy', '-mpegts_copyts', '1', '-muxdelay', '0', '-f', 'mpegts', str(temporary)]
-                        subprocess.run(command, capture_output=True, check=True, timeout=30)
+                        subprocess.run(command, capture_output=True, check=True, timeout=timeout(30))
                     else:
                         video.replace(temporary)
                     temporary.replace(target)
                     LOGGER.info('[%s] Section %s ready in %.2fs.', self.id[:8], index, time.monotonic() - render_started)
-                except (subprocess.SubprocessError, OSError):
+                except (subprocess.SubprocessError, OSError) as error:
                     temporary.unlink(missing_ok=True)
                     if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
                         raise ValueError('Session stopped.') from None
+                    if warming and isinstance(error, subprocess.TimeoutExpired):
+                        raise WarmBusy('Current playback has priority; intro preparation deferred.') from None
                     log_process_error(f'[{self.id[:8]}] Section {index} failed', self.app.cache / 'render-error.log')
                     if self.source_proxy is not None and self.source_proxy.last_error:
                         raise ValueError(self.source_proxy.last_error) from None
@@ -1091,7 +1115,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         app = self.server.app
         if self.path == '/v1/status':
-            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True, 'temporaryCache': True, 'cacheIdleSeconds': SESSION_TTL, 'prefetchSections': PREFETCH_SECTIONS, 'nextEpisodePreload': True, 'outputResolutions': list(OUTPUT_PROFILES), 'connectionBenchmark': True, 'renderBenchmarks': app.render_benchmarks, 'homeAddress': app.home_address})
+            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True, 'temporaryCache': True, 'cacheIdleSeconds': SESSION_TTL, 'prefetchSections': PREFETCH_SECTIONS, 'nextEpisodePreload': True, 'introSeekPreparation': True, 'outputResolutions': list(OUTPUT_PROFILES), 'connectionBenchmark': True, 'renderBenchmarks': app.render_benchmarks, 'homeAddress': app.home_address})
             return
         benchmark = re.fullmatch(r'/v1/benchmark/bytes/([0-9]{1,8})', self.path)
         if benchmark:
@@ -1118,7 +1142,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 app.benchmark_lock.release()
             return
-        match = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)(?:/(index\.m3u8|\d+\.ts|enhanced\.mp4))?', self.path)
+        match = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)(?:/(index\.m3u8|\d+\.ts|intro/\d+\.ts|enhanced\.mp4))?', self.path)
         with app.lock:
             session = app.session
             if not match or not session or match[1] != session.id or session.cancelled.is_set():
@@ -1129,7 +1153,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if match[2] is None:
                 session.export_touched = time.monotonic()
-                self.reply(200, {'id': session.id, 'status': session.status, 'error': session.error, 'duration': session.duration, 'exportStatus': session.export_status,
+                self.reply(200, {'id': session.id, 'status': session.status, 'error': session.error, 'duration': session.duration, 'segmentSeconds': session.segment_seconds, 'exportStatus': session.export_status,
                                  'exportProgress': session.export_progress, 'exportError': session.export_error, 'stage': session.stage,
                                  'downloadBytes': session.download_bytes, 'downloadTotal': session.download_total})
             elif session.status != 'ready':
@@ -1146,6 +1170,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 with file.open('rb') as source:
                     shutil.copyfileobj(source, self.wfile, 256 * 1024)
+            elif match[2].startswith('intro/'):
+                index = int(match[2].split('/')[-1][:-3])
+                self.reply(200, session.segment(index, warming=True), 'video/mp2t')
             elif match[2] == 'index.m3u8':
                 self.reply(200, session.playlist(), 'application/vnd.apple.mpegurl')
             else:
@@ -1156,6 +1183,8 @@ class Handler(BaseHTTPRequestHandler):
                     session.prefetch_ready = False
                 self.reply(200, session.segment(index), 'video/mp2t')
                 session.prefetch(index)
+        except WarmBusy:
+            self.reply(202, {'status': 'waiting'})
         except ValueError as error:
             self.reply(422, {'error': str(error)})
 

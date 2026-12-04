@@ -641,6 +641,8 @@ struct PlayerSheet: View {
     @State private var showingPCSetup = false
     @AppStorage("playback.introSkip.enabled") private var introSkipEnabled = true
     @State private var introSkip: IntroSkipInterval?
+    @State private var introSkipPrepared = false
+    @State private var introPreparationMessage: String?
     @StateObject private var anime4KBenchmark = Anime4KBenchmarkController()
     @StateObject private var pictureInPicture = PlaybackPictureInPicture()
     @AppStorage("playback.skipFillerEpisodes") private var skipFillerEpisodes = true
@@ -683,23 +685,26 @@ struct PlayerSheet: View {
                                 toggleFullscreen: { enterFullscreen() },
                                 onSwipeDown: closePlayer
                             ) {
-                                if introSkipEnabled, let introSkip {
-                                    IntroSkipButton(player: player, interval: introSkip)
-                                }
-                                if !showingUpNext, let immediateNextEpisode {
-                                    NextEpisodeButton(
-                                        player: player,
-                                        episode: immediateNextEpisode,
-                                        preferredEpisode: nextEpisode,
-                                        alternateEpisode: alternateNextEpisode,
-                                        skippingFillers: skipFillerEpisodes,
-                                        playAlternate: playAlternateNextEpisode,
-                                        assetDuration: assetDuration,
-                                        leadTime: nextEpisodeLeadTime,
-                                        isEpisodeComplete: false,
-                                        action: playNextEpisode
-                                    )
-                                }
+                                HStack(alignment: .bottom, spacing: 16) {
+                                    if introSkipEnabled, (!usesHomePC || introSkipPrepared), let introSkip {
+                                        IntroSkipButton(player: player, interval: introSkip)
+                                    }
+                                    Spacer(minLength: 16)
+                                    if !showingUpNext, let immediateNextEpisode {
+                                        NextEpisodeButton(
+                                            player: player,
+                                            episode: immediateNextEpisode,
+                                            preferredEpisode: nextEpisode,
+                                            alternateEpisode: alternateNextEpisode,
+                                            skippingFillers: skipFillerEpisodes,
+                                            playAlternate: playAlternateNextEpisode,
+                                            assetDuration: assetDuration,
+                                            leadTime: nextEpisodeLeadTime,
+                                            isEpisodeComplete: false,
+                                            action: playNextEpisode
+                                        )
+                                    }
+                                }.frame(maxWidth: .infinity)
                             }
                             .id(ObjectIdentifier(player))
                         }
@@ -788,13 +793,27 @@ struct PlayerSheet: View {
             guard player == nil else { return }
             await preparePlayback(requestID: retryToken)
         }
-        .task(id: "\(episode.id)|\(assetDuration)|\(introSkipEnabled)") {
+        .task(id: "\(episode.id)|\(assetDuration)|\(introSkipEnabled)|\(homePCSession?.id ?? "original")") {
             introSkip = nil
+            introSkipPrepared = false
+            introPreparationMessage = nil
             guard introSkipEnabled, assetDuration > 0, let number = episode.episodeNumber else { return }
             let interval = await IntroSkipService.shared.intro(anime: anime, episode: number, duration: assetDuration,
                 linkedAniListID: model.aniList.linkedMediaID(for: anime.id))
             guard !Task.isCancelled else { return }
             introSkip = interval
+            if usesHomePC, let interval, let session = homePCSession {
+                introPreparationMessage = "Preparing post-intro video…"
+                do {
+                    try await session.prepareIntroSkip(at: interval.end)
+                    guard !Task.isCancelled, homePCSession === session else { return }
+                    introSkipPrepared = true
+                    introPreparationMessage = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    introPreparationMessage = error.localizedDescription
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             displaySleep.update(isPlaybackActive: false, isAppActive: false)
@@ -831,7 +850,7 @@ struct PlayerSheet: View {
                 isEnhancedCopy: isPlayingEnhancedCopy,
                 continueOriginal: continueOriginalPlayback,
                 settingsMenu: playbackSettingsMenu,
-                introSkip: introSkipEnabled ? introSkip : nil,
+                introSkip: introSkipEnabled && (!usesHomePC || introSkipPrepared) ? introSkip : nil,
                 showingPCSetup: $showingPCSetup,
                 isPresented: Binding(get: { isFullscreen }, set: { fullscreen in
                     prefersFullscreen = fullscreen
@@ -913,6 +932,7 @@ struct PlayerSheet: View {
                 Toggle("Show Skip intro button", isOn: $introSkipEnabled)
                 if let introSkip { Text("Timings by \(introSkip.provider)") }
                 else { Text("AniSkip with Anime Skip fallback") }
+                if usesHomePC, let introPreparationMessage { Text(introPreparationMessage) }
             }
         } label: {
             Image(systemName: "ellipsis.circle")
@@ -1386,23 +1406,26 @@ private struct FullscreenPlaybackView<SettingsMenu: View>: View {
                         isFullscreen: true,
                         toggleFullscreen: { isPresented = false }
                     ) {
-                        if let introSkip {
-                            IntroSkipButton(player: player, interval: introSkip)
-                        }
-                        if let nextEpisode = episodes.nextEpisode(after: episode) {
-                            NextEpisodeButton(
-                                player: player,
-                                episode: nextEpisode,
-                                preferredEpisode: episodes.nextEpisode(after: episode, skippingFillers: skipFillerEpisodes),
-                                alternateEpisode: episodes.nextEpisode(after: episode, skippingFillers: !skipFillerEpisodes),
-                                skippingFillers: skipFillerEpisodes,
-                                playAlternate: playAlternate,
-                                assetDuration: assetDuration,
-                                leadTime: nextEpisodeLeadTime,
-                                isEpisodeComplete: isEpisodeComplete,
-                                action: playNext
-                            )
-                        }
+                        HStack(alignment: .bottom, spacing: 16) {
+                            if let introSkip {
+                                IntroSkipButton(player: player, interval: introSkip)
+                            }
+                            Spacer(minLength: 16)
+                            if let nextEpisode = episodes.nextEpisode(after: episode) {
+                                NextEpisodeButton(
+                                    player: player,
+                                    episode: nextEpisode,
+                                    preferredEpisode: episodes.nextEpisode(after: episode, skippingFillers: skipFillerEpisodes),
+                                    alternateEpisode: episodes.nextEpisode(after: episode, skippingFillers: !skipFillerEpisodes),
+                                    skippingFillers: skipFillerEpisodes,
+                                    playAlternate: playAlternate,
+                                    assetDuration: assetDuration,
+                                    leadTime: nextEpisodeLeadTime,
+                                    isEpisodeComplete: isEpisodeComplete,
+                                    action: playNext
+                                )
+                            }
+                        }.frame(maxWidth: .infinity)
                     }
                     .id(ObjectIdentifier(player))
                     if let level {
