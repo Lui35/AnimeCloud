@@ -641,6 +641,7 @@ struct PlayerSheet: View {
     @State private var showingPCSetup = false
     @AppStorage("playback.introSkip.enabled") private var introSkipEnabled = true
     @State private var introSkip: IntroSkipInterval?
+    @State private var outroSkip: IntroSkipInterval?
     @State private var introSkipPrepared = false
     @State private var introPreparationMessage: String?
     @StateObject private var anime4KBenchmark = Anime4KBenchmarkController()
@@ -700,6 +701,7 @@ struct PlayerSheet: View {
                                             playAlternate: playAlternateNextEpisode,
                                             assetDuration: assetDuration,
                                             leadTime: nextEpisodeLeadTime,
+                                            outro: outroSkip,
                                             isEpisodeComplete: false,
                                             action: playNextEpisode
                                         )
@@ -795,16 +797,17 @@ struct PlayerSheet: View {
         }
         .task(id: "\(episode.id)|\(assetDuration)|\(introSkipEnabled)|\(String(describing: player.map(ObjectIdentifier.init)))") {
             introSkip = nil
+            outroSkip = nil
             introSkipPrepared = false
             introPreparationMessage = nil
             // Session assignment precedes bridge readiness; wait for its actual player.
-            guard introSkipEnabled, let playbackPlayer = player, assetDuration > 0, let number = episode.episodeNumber else { return }
+            guard let playbackPlayer = player, assetDuration > 0, let number = episode.episodeNumber else { return }
             let session = homePCSession
             let interval = await IntroSkipService.shared.intro(anime: anime, episode: number, duration: assetDuration,
                 linkedAniListID: model.aniList.linkedMediaID(for: anime.id))
             guard !Task.isCancelled, player === playbackPlayer else { return }
             introSkip = interval
-            if usesHomePC, let interval, let session {
+            if introSkipEnabled, usesHomePC, let interval, let session {
                 introPreparationMessage = "Preparing post-intro video…"
                 do {
                     try await session.prepareIntroSkip(at: interval.end)
@@ -816,6 +819,10 @@ struct PlayerSheet: View {
                     introPreparationMessage = error.localizedDescription
                 }
             }
+            let ending = await IntroSkipService.shared.outro(anime: anime, episode: number, duration: assetDuration,
+                linkedAniListID: model.aniList.linkedMediaID(for: anime.id))
+            guard !Task.isCancelled, player === playbackPlayer else { return }
+            outroSkip = ending
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             displaySleep.update(isPlaybackActive: false, isAppActive: false)
@@ -853,6 +860,7 @@ struct PlayerSheet: View {
                 continueOriginal: continueOriginalPlayback,
                 settingsMenu: playbackSettingsMenu,
                 introSkip: introSkipEnabled && (!usesHomePC || introSkipPrepared) ? introSkip : nil,
+                outroSkip: outroSkip,
                 showingPCSetup: $showingPCSetup,
                 isPresented: Binding(get: { isFullscreen }, set: { fullscreen in
                     prefersFullscreen = fullscreen
@@ -930,11 +938,12 @@ struct PlayerSheet: View {
                     Button("Play saved enhanced copy", action: playSavedEnhancedCopy)
                 }
             }
-            Menu("Intro skipping") {
+            Menu("Intro & outro") {
                 Toggle("Show Skip intro button", isOn: $introSkipEnabled)
                 if let introSkip { Text("Timings by \(introSkip.provider)") }
                 else { Text("AniSkip with Anime Skip fallback") }
                 if usesHomePC, let introPreparationMessage { Text(introPreparationMessage) }
+                if let outroSkip { Text("Next episode timing by \(outroSkip.provider)") }
             }
         } label: {
             Image(systemName: "ellipsis.circle")
@@ -1353,6 +1362,7 @@ private struct FullscreenPlaybackView<SettingsMenu: View>: View {
     let continueOriginal: () -> Void
     let settingsMenu: SettingsMenu
     let introSkip: IntroSkipInterval?
+    let outroSkip: IntroSkipInterval?
     @Binding var showingPCSetup: Bool
     @Binding var isPresented: Bool
     let animeName: String
@@ -1423,6 +1433,7 @@ private struct FullscreenPlaybackView<SettingsMenu: View>: View {
                                     playAlternate: playAlternate,
                                     assetDuration: assetDuration,
                                     leadTime: nextEpisodeLeadTime,
+                                    outro: outroSkip,
                                     isEpisodeComplete: isEpisodeComplete,
                                     action: playNext
                                 )
@@ -1874,6 +1885,7 @@ private struct NextEpisodeButton: View {
     let playAlternate: () -> Void
     let assetDuration: Double
     let leadTime: Int
+    let outro: IntroSkipInterval?
     let isEpisodeComplete: Bool
     let action: () -> Void
     @State private var isNearEnd = false
@@ -1908,12 +1920,15 @@ private struct NextEpisodeButton: View {
         .onChange(of: leadTime) { _, _ in
             updateVisibility(at: player.currentTime().seconds)
         }
+        .onChange(of: outro) { _, _ in
+            updateVisibility(at: player.currentTime().seconds)
+        }
     }
 
     private func updateVisibility(at position: Double) {
         let itemDuration = player.currentItem?.duration.seconds ?? 0
         let duration = itemDuration.isFinite && itemDuration > 0 ? itemDuration : assetDuration
-        let shouldShow = NextEpisodeTiming.isNearEnd(position: position, duration: duration, leadTime: leadTime)
+        let shouldShow = NextEpisodeTiming.isNearEnd(position: position, duration: duration, leadTime: leadTime, outro: outro)
         if isNearEnd != shouldShow { isNearEnd = shouldShow }
     }
 }
@@ -1925,8 +1940,9 @@ enum NextEpisodeTiming {
         "playback.nextEpisodeLeadTime.\(animeID)"
     }
 
-    static func isNearEnd(position: Double, duration: Double, leadTime: Int = defaultLeadTime) -> Bool {
+    static func isNearEnd(position: Double, duration: Double, leadTime: Int = defaultLeadTime, outro: IntroSkipInterval? = nil) -> Bool {
         guard position.isFinite, duration.isFinite, duration > 0 else { return false }
+        if let outro { return outro.contains(position) }
         let start = Double(leadTime) < duration ? duration - Double(leadTime) : duration * 0.5
         return position >= start
     }

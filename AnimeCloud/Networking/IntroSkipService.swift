@@ -80,8 +80,17 @@ actor IntroSkipService {
     }
 
     func intro(anime: Anime, episode: Int, duration: Double, linkedAniListID: Int? = nil) async -> IntroSkipInterval? {
+        await timing(anime: anime, episode: episode, duration: duration, linkedAniListID: linkedAniListID, type: "op")
+    }
+
+    func outro(anime: Anime, episode: Int, duration: Double, linkedAniListID: Int? = nil) async -> IntroSkipInterval? {
+        await timing(anime: anime, episode: episode, duration: duration, linkedAniListID: linkedAniListID, type: "ed")
+    }
+
+    private func timing(anime: Anime, episode: Int, duration: Double, linkedAniListID: Int?, type: String) async -> IntroSkipInterval? {
         guard episode > 0, duration.isFinite, (5...14400).contains(duration) else { return nil }
-        let key = "\(anime.id)|\(episode)|\(Int(duration.rounded()))"
+        let baseKey = "\(anime.id)|\(episode)|\(Int(duration.rounded()))"
+        let key = type == "op" ? baseKey : baseKey + "|ed"
         if let cached = cache[key], Date().timeIntervalSince(cached.saved) < 7 * 86400 { return cached.interval }
         var titles = [anime.name]
         var match: AniListMedia?
@@ -93,17 +102,24 @@ actor IntroSkipService {
         if let match { titles += match.title.values }
         var interval: IntroSkipInterval?
         if let malID = match?.idMal, malID > 0 {
-            do { interval = try await aniSkip(malID: malID, episode: episode, duration: duration) }
+            do {
+                let timings = try await aniSkip(malID: malID, episode: episode, duration: duration)
+                guard !Task.isCancelled else { return nil }
+                for (kind, value) in timings {
+                    cache[kind == "op" ? baseKey : baseKey + "|ed"] = Cached(saved: Date(), interval: value)
+                }
+                interval = timings[type]
+            }
             catch { if Task.isCancelled { return nil } }
         }
         guard !Task.isCancelled else { return nil }
         if interval == nil {
-            do { interval = try await animeSkip(titles: titles, episode: episode, duration: duration) }
+            do { interval = try await animeSkip(titles: titles, episode: episode, duration: duration, type: type) }
             catch { if Task.isCancelled { return nil } }
         }
         guard !Task.isCancelled else { return nil }
-        if let interval {
-            cache[key] = Cached(saved: Date(), interval: interval)
+        if let interval { cache[key] = Cached(saved: Date(), interval: interval) }
+        if !cache.isEmpty {
             let newest = cache.sorted { $0.value.saved > $1.value.saved }.prefix(64)
             cache = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
             if let data = try? JSONEncoder().encode(cache) { defaults.set(data, forKey: Self.cacheKey) }
@@ -111,21 +127,26 @@ actor IntroSkipService {
         return interval
     }
 
-    private func aniSkip(malID: Int, episode: Int, duration: Double) async throws -> IntroSkipInterval? {
+    private func aniSkip(malID: Int, episode: Int, duration: Double) async throws -> [String: IntroSkipInterval] {
         var url = URLComponents(string: "https://api.aniskip.com/v2/skip-times/\(malID)/\(episode)")!
-        url.queryItems = [URLQueryItem(name: "types[]", value: "op"),
+        url.queryItems = [URLQueryItem(name: "types[]", value: "op"), URLQueryItem(name: "types[]", value: "ed"),
             URLQueryItem(name: "episodeLength", value: String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), duration))]
         var request = URLRequest(url: url.url!)
         request.timeoutInterval = 8
         let response: AniSkipResponse = try await data(request)
-        guard response.found else { return nil }
-        return response.results?.filter { $0.skipType == "op" }
-            .compactMap { IntroSkipInterval.validated(start: $0.interval.startTime, end: $0.interval.endTime,
-                reference: $0.episodeLength, duration: duration, provider: "AniSkip") }
-            .min { abs($0.referenceDuration - duration) < abs($1.referenceDuration - duration) }
+        guard response.found else { return [:] }
+        var timings = [String: IntroSkipInterval]()
+        for type in ["op", "ed"] {
+            timings[type] = response.results?.filter { $0.skipType == type }
+                .compactMap { IntroSkipInterval.validated(start: $0.interval.startTime, end: $0.interval.endTime,
+                    reference: $0.episodeLength, duration: duration, provider: "AniSkip") }
+                .filter { type == "op" || $0.start >= duration * 0.5 }
+                .min { abs($0.referenceDuration - duration) < abs($1.referenceDuration - duration) }
+        }
+        return timings
     }
 
-    func animeSkip(titles: [String], episode: Int, duration: Double) async throws -> IntroSkipInterval? {
+    func animeSkip(titles: [String], episode: Int, duration: Double, type: String = "op") async throws -> IntroSkipInterval? {
         struct Shows: Decodable { let searchShows: [Show] }
         struct Episodes: Decodable { let findEpisodesByShowId: [EpisodeRecord] }
         let shows: Shows = try await graphQL("query ($search: String!) { searchShows(search: $search, limit: 8) { id name originalName } }", variables: ["search": titles[0]])
@@ -150,10 +171,14 @@ actor IntroSkipService {
             for row in matches {
                 guard let reference = row.baseDuration else { continue }
                 let stamps = row.timestamps.sorted { $0.at < $1.at }
-                for (index, stamp) in stamps.enumerated() where ["intro", "opening"].contains(stamp.type.name.lowercased()) {
-                    guard index + 1 < stamps.count,
-                          let choice = IntroSkipInterval.validated(start: stamp.at, end: stamps[index + 1].at,
+                for (index, stamp) in stamps.enumerated() where (type == "op" ? ["intro", "opening"] : ["credits"]).contains(stamp.type.name.lowercased()) {
+                    let end: Double
+                    if index + 1 < stamps.count { end = stamps[index + 1].at }
+                    else if type == "ed" { end = reference }
+                    else { continue }
+                    guard let choice = IntroSkipInterval.validated(start: stamp.at, end: end,
                             reference: reference, duration: duration, provider: "Anime Skip") else { continue }
+                    guard type == "op" || choice.start >= duration * 0.5 else { continue }
                     choices.append(choice)
                 }
             }

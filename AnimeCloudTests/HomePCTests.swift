@@ -88,6 +88,13 @@ final class HomePCTests: XCTestCase {
         XCTAssertEqual(primary?.provider, "AniSkip")
         XCTAssertEqual(primary?.start, 100)
         XCTAssertEqual(primary?.end, 190)
+        let beforeOutro = IntroFixtureProtocol.requests.count
+        let outro = await service.outro(anime: anime, episode: 42, duration: 1440)
+        XCTAssertEqual(outro?.start, 1320)
+        XCTAssertEqual(outro?.end, 1410)
+        XCTAssertEqual(IntroFixtureProtocol.requests.count, beforeOutro, "One AniSkip request must supply both intro and outro")
+        let types = URLComponents(url: try XCTUnwrap(IntroFixtureProtocol.requests.first { $0.url?.host == "api.aniskip.com" }?.url), resolvingAgainstBaseURL: false)?.queryItems?.filter { $0.name == "types[]" }.compactMap(\.value)
+        XCTAssertEqual(Set(types ?? []), Set(["op", "ed"]))
         let count = IntroFixtureProtocol.requests.count
         let restored = IntroSkipService(session: session, defaults: defaults)
         let cached = await restored.intro(anime: anime, episode: 42, duration: 1440)
@@ -99,10 +106,45 @@ final class HomePCTests: XCTestCase {
         XCTAssertEqual(fallback?.provider, "Anime Skip")
         XCTAssertEqual(fallback?.start, 90)
         XCTAssertEqual(fallback?.end, 180)
+        let fallbackOutro = await service.outro(anime: anime, episode: 43, duration: 1440)
+        XCTAssertEqual(fallbackOutro?.provider, "Anime Skip")
+        XCTAssertEqual(fallbackOutro?.start, 1330)
+        XCTAssertEqual(fallbackOutro?.end, 1420)
         XCTAssertTrue(IntroFixtureProtocol.requests.contains { $0.value(forHTTPHeaderField: "X-Client-ID") == IntroSkipService.sharedAnimeSkipClientID })
         IntroFixtureProtocol.reset(mode: .unavailable)
         let unavailable = await service.intro(anime: anime, episode: 44, duration: 1440)
         XCTAssertNil(unavailable)
+        let cachedOutro = await restored.outro(anime: anime, episode: 42, duration: 1440)
+        XCTAssertEqual(cachedOutro, outro, "Outro timings must persist for offline reuse separately from intro timings")
+    }
+
+    func testOutroHandlesTerminalCreditsAndRejectsMixedCreditsOrWrongEdition() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [IntroFixtureProtocol.self]
+        let name = "OutroSkipTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        IntroFixtureProtocol.reset(mode: .terminalCredits)
+        let service = IntroSkipService(session: URLSession(configuration: configuration), defaults: defaults)
+        let terminal = try await service.animeSkip(titles: ["Black Clover"], episode: 43, duration: 1440, type: "ed")
+        XCTAssertEqual(terminal?.start, 1330)
+        XCTAssertEqual(terminal?.end, 1440)
+        let wrongEdition = try await service.animeSkip(titles: ["Black Clover"], episode: 43, duration: 1400, type: "ed")
+        XCTAssertNil(wrongEdition)
+        IntroFixtureProtocol.reset(mode: .mixedCredits)
+        let mixedService = IntroSkipService(session: URLSession(configuration: configuration), defaults: defaults)
+        let mixed = try await mixedService.animeSkip(titles: ["Black Clover"], episode: 43, duration: 1440, type: "ed")
+        XCTAssertNil(mixed)
+    }
+
+    func testNextEpisodeUsesOutroWindowAndKeepsPostCreditsOutOfIt() throws {
+        let outro = try XCTUnwrap(IntroSkipInterval.validated(start: 1320, end: 1410, reference: 1440, duration: 1440, provider: "AniSkip"))
+        XCTAssertFalse(NextEpisodeTiming.isNearEnd(position: 1319, duration: 1440, leadTime: 300, outro: outro))
+        XCTAssertTrue(NextEpisodeTiming.isNearEnd(position: 1320, duration: 1440, outro: outro))
+        XCTAssertTrue(NextEpisodeTiming.isNearEnd(position: 1400, duration: 1440, outro: outro))
+        XCTAssertFalse(NextEpisodeTiming.isNearEnd(position: 1415, duration: 1440, outro: outro))
+        XCTAssertFalse(NextEpisodeTiming.isNearEnd(position: 1319, duration: 1440))
+        XCTAssertTrue(NextEpisodeTiming.isNearEnd(position: 1320, duration: 1440))
     }
 
     func testLiveIntroProvidersIfRequestedByLocalFixture() async throws {
@@ -581,7 +623,7 @@ private final class MediaRecoveryProtocol: URLProtocol, @unchecked Sendable {
 }
 
 private final class IntroFixtureProtocol: URLProtocol, @unchecked Sendable {
-    enum Mode { case aniSkip, animeSkip, unavailable }
+    enum Mode { case aniSkip, animeSkip, terminalCredits, mixedCredits, unavailable }
     private static let lock = NSLock()
     private static var mode = Mode.aniSkip
     private static var recorded = [URLRequest]()
@@ -599,7 +641,7 @@ private final class IntroFixtureProtocol: URLProtocol, @unchecked Sendable {
             body = #"{"data":{"Page":{"media":[{"id":97940,"idMal":34572,"title":{"romaji":"Black Clover"},"startDate":{"year":2017}}]}}}"#
         } else if host == "api.aniskip.com" {
             body = mode == .aniSkip
-                ? #"{"found":true,"results":[{"skipType":"op","episodeLength":1440,"interval":{"startTime":100,"endTime":190}}]}"#
+                ? #"{"found":true,"results":[{"skipType":"op","episodeLength":1440,"interval":{"startTime":100,"endTime":190}},{"skipType":"ed","episodeLength":1440,"interval":{"startTime":1320,"endTime":1410}}]}"#
                 : #"{"found":false,"results":[]}"#
         } else {
             var payload = request.httpBody ?? Data()
@@ -618,7 +660,13 @@ private final class IntroFixtureProtocol: URLProtocol, @unchecked Sendable {
             if query.contains("searchShows") {
                 body = #"{"data":{"searchShows":[{"id":"clover-show","name":"Black Clover"},{"id":"wrong-show","name":"Black Clover Movie"}]}}"#
             } else {
-                body = #"{"data":{"findEpisodesByShowId":[{"absoluteNumber":"43","baseDuration":1440,"timestamps":[{"at":90,"type":{"name":"Intro"}},{"at":180,"type":{"name":"Canon"}}]}]}}"#
+                if mode == .terminalCredits {
+                    body = #"{"data":{"findEpisodesByShowId":[{"absoluteNumber":"43","baseDuration":1440,"timestamps":[{"at":1330,"type":{"name":"Credits"}}]}]}}"#
+                } else if mode == .mixedCredits {
+                    body = #"{"data":{"findEpisodesByShowId":[{"absoluteNumber":"43","baseDuration":1440,"timestamps":[{"at":1330,"type":{"name":"Mixed Credits"}},{"at":1420,"type":{"name":"Canon"}}]}]}}"#
+                } else {
+                body = #"{"data":{"findEpisodesByShowId":[{"absoluteNumber":"43","baseDuration":1440,"timestamps":[{"at":90,"type":{"name":"Intro"}},{"at":180,"type":{"name":"Canon"}},{"at":1330,"type":{"name":"Credits"}},{"at":1420,"type":{"name":"Canon"}}]}]}}"#
+                }
             }
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type":"application/json"])!
