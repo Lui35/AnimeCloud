@@ -299,6 +299,7 @@ final class Anime4KBenchmarkController: ObservableObject {
 struct Anime4KModeMenu: View {
     let mode: Anime4KPlaybackMode
     let selectMode: (Anime4KPlaybackMode) -> Void
+    var title: String? = nil
 
     var body: some View {
         Menu {
@@ -310,10 +311,14 @@ struct Anime4KModeMenu: View {
                 ForEach(Anime4KPlaybackMode.highQualityModes) { mode in modeButton(mode) }
             }
         } label: {
-            Image(systemName: "sparkles.tv")
-                .foregroundStyle(mode.preset == nil ? .white : CloudTheme.cyan)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            if let title {
+                Text(title)
+            } else {
+                Image(systemName: "sparkles.tv")
+                    .foregroundStyle(mode.preset == nil ? .white : CloudTheme.cyan)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
         }
         .accessibilityLabel("Anime4K enhancement: \(mode.fullDisplayName)")
     }

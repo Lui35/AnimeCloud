@@ -102,17 +102,13 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
           IPA_PATH: Build/Unsigned/AnimeCloud-${{ steps.release.outputs.tag }}-unsigned.ipa
           RELEASE_NOTES: |
-            Download the unsigned IPA for LiveContainer or another compatible sideloading tool. Update both the iPhone app and Windows companion. Existing pairing remains valid.
+            Download the unsigned IPA for LiveContainer or another compatible sideloading tool. This update simplifies the phone player menu; the v1.16.0 PC companion remains compatible and does not need restarting.
 
-            PC episode caches now remain for 15 idle minutes after closing or switching, so reopening or adjusting settings can reuse completed work. Closing still stops preparation, look-ahead and exports. Expired PC files are removed automatically, including after a companion restart; pairing, logs and phone downloads remain intact.
+            Play on Home PC is now one action using the saved phone quality setting. Once PC playback starts, its menu shows PC quality, connection testing and Switch to original. Original playback instead shows local Anime4K and its device benchmark. The menu no longer repeats the current source as an action or mixes PC and device tests.
 
-            Streaming now prepares up to three six-second sections ahead on the PC after delivering the requested section. Seeking redirects queued look-ahead and cached sections remain available during the idle grace period. AVPlayer controls phone buffering; this does not guarantee uninterrupted playback on every source or network.
+            Local Anime4K choices retain Off, Fast and High Quality groups with the selected mode marked. Switching playback sources stays in full screen and resumes the saved position. An explicit original selection cannot silently fall back to a saved enhanced copy.
 
-            The anime page now resumes the same episode as Home Continue Watching. Normal white Play Next buttons use an ordinary tap; orange filler choices retain tap/hold behavior and the existing skip preference.
-
-            A shared three-dot Playback settings menu is available in the small player and full screen. Switch between original video and Home PC A+A HQ at Full HD, 2K or 4K without leaving full screen. Device and PC connection benchmarks move under Tests and setup.
-
-            Extract the complete companion ZIP and run Companion/Start-Companion.cmd on a Windows NVIDIA PC. Keep it awake and on the same local network. Verify downloads with the accompanying .sha256 files.
+            Existing A+A HQ quality, 15-minute idle cache retention, three-section PC look-ahead and saved pairing are unchanged. Verify downloads with the accompanying .sha256 files.
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${IPA_PATH}" "${IPA_PATH}.sha256" Build/Unsigned/source.json Build/Unsigned/AnimeCloud-HomePC.zip Build/Unsigned/AnimeCloud-HomePC.zip.sha256 --clobber

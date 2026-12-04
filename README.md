@@ -184,3 +184,7 @@ AnimeCloud communicates with the original Anime Cloud servers through a legacy c
 PC episode work now has a **15-minute idle grace period**, including across companion restarts. Exit stops rendering and exports; returning within the grace period reuses cached work. Expired PC episode folders are removed automatically while pairing, logs and phone downloads remain intact. Streaming renders six-second sections on demand and prepares up to three following sections on the PC, redirecting after a seek. AVPlayer controls phone-side buffering.
 
 The anime page's primary button uses the same resume/next-unwatched selection as Home's Continue Watching card. Normal white Play Next buttons use a standard tap; orange filler choices retain their tap/hold alternate actions and the existing preference to swap those actions. A shared **… Playback settings** menu is available in the small player and full screen, including switching to PC rendering at Full HD/2K/4K. Device benchmarks and PC connection testing sit under Tests and setup.
+
+### Contextual player settings (v1.16.1)
+
+**Play on Home PC** uses the saved phone quality in one tap. During PC playback, the three-dot menu offers PC quality, connection testing and switching to original video. During original playback, it offers local Anime4K (Off/Fast/High Quality), the device benchmark and switching to PC. It does not offer the already-active source as a redundant action. Switching sources preserves full screen; explicit original playback bypasses saved enhanced copies. The v1.16.0 companion remains compatible.

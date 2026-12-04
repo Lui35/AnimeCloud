@@ -187,6 +187,7 @@ final class HomePCTests: XCTestCase {
         let saved = try XCTUnwrap(downloads.enhancedURL(for: episode.id))
         XCTAssertEqual(try Data(contentsOf: saved), Data("enhanced".utf8))
         XCTAssertEqual(downloads.originalURL(for: episode.id), original)
+        XCTAssertEqual(downloads.localURL(for: episode.id, originalOnly: true), original)
         let reloaded = EpisodeDownloads(api: .live, defaults: defaults, directory: directory)
         XCTAssertEqual(reloaded.enhancedURL(for: episode.id), saved)
         XCTAssertEqual(reloaded.records[episode.id]?.enhancedResolution, "2160")
@@ -203,6 +204,7 @@ final class HomePCTests: XCTestCase {
         try reloaded.storeEnhancedCopy(onlyEnhanced, anime: anime, episode: episode, position: 0, resolution: "1080")
         XCTAssertNil(reloaded.originalURL(for: episode.id))
         XCTAssertNotNil(reloaded.localURL(for: episode.id))
+        XCTAssertNil(reloaded.localURL(for: episode.id, originalOnly: true), "Switching to original must not silently replay an enhanced copy")
     }
 
     @MainActor

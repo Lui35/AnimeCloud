@@ -803,7 +803,7 @@ struct PlayerSheet: View {
                 benchmark: anime4KBenchmark,
                 pictureInPicture: pictureInPicture,
                 isHomePC: usesHomePC,
-                isEnhancedCopy: preferEnhancedDownload || (model.downloads.originalURL(for: episode.id) == nil && model.downloads.enhancedURL(for: episode.id) != nil),
+                isEnhancedCopy: isPlayingEnhancedCopy,
                 continueOriginal: continueOriginalPlayback,
                 settingsMenu: playbackSettingsMenu,
                 showingPCSetup: $showingPCSetup,
@@ -823,49 +823,61 @@ struct PlayerSheet: View {
     }
 
     private var anime4KMode: Anime4KPlaybackMode {
-        usesHomePC || preferEnhancedDownload || (model.downloads.originalURL(for: episode.id) == nil && model.downloads.enhancedURL(for: episode.id) != nil) ? .off : (Anime4KPlaybackMode(rawValue: anime4KModeRawValue) ?? .off)
+        usesHomePC || isPlayingEnhancedCopy ? .off : (Anime4KPlaybackMode(rawValue: anime4KModeRawValue) ?? .off)
+    }
+
+    private var isPlayingEnhancedCopy: Bool {
+        preferEnhancedDownload || (!bypassHomePC && model.downloads.originalURL(for: episode.id) == nil && model.downloads.enhancedURL(for: episode.id) != nil)
     }
 
     private var playbackSettingsMenu: some View {
         Menu {
-            Section("Playback source") {
-                if model.downloads.originalURL(for: episode.id) != nil || !downloadedPlayback {
-                    Button(model.downloads.originalURL(for: episode.id) != nil ? "Play original download" : "Play original stream", action: continueOriginalPlayback)
-                }
-                if model.downloads.enhancedURL(for: episode.id) != nil {
-                    Button("Play saved enhanced copy") {
-                        preferEnhancedDownload = true
-                        forceHomePC = false
-                        bypassHomePC = true
-                        tearDownPlayer(deactivateAudio: false)
-                        retryToken = UUID()
-                    }
-                }
-                if HomePCSettings.shared.pairing != nil {
-                    Menu("Home PC · A+A HQ") {
+            if usesHomePC {
+                Section("Home PC · A+A HQ") {
+                    Menu("Quality · " + HomePCQuality.title(for: homePCSession?.resolution ?? HomePCSettings.shared.resolution)) {
                         ForEach(HomePCQuality.allCases) { quality in
-                            Button(quality.title + " · " + quality.detail) { playOnPC(resolution: quality.rawValue) }
+                            Button { playOnPC(resolution: quality.rawValue) } label: {
+                                if quality.rawValue == homePCSession?.resolution {
+                                    Label(quality.title, systemImage: "checkmark")
+                                } else {
+                                    Text(quality.title)
+                                }
+                            }
+                            .disabled(quality.rawValue == homePCSession?.resolution)
                         }
                     }
+                    Button("Connection & quality test", systemImage: "gauge.with.dots.needle.67percent", action: openPCSetup)
                     if !isFullscreen {
                         Button("Save enhanced copy to phone") { savingEnhanced = true }
                     }
                 }
-            }
-            if !usesHomePC && !preferEnhancedDownload {
-                Menu("On-device enhancement") {
-                    ForEach(Anime4KPlaybackMode.allCases) { mode in
-                        Button(mode.fullDisplayName) { selectAnime4KMode(mode) }
+                if model.downloads.originalURL(for: episode.id) != nil || !downloadedPlayback {
+                    Button("Switch to original", systemImage: "play.rectangle", action: continueOriginalPlayback)
+                } else if model.downloads.enhancedURL(for: episode.id) != nil {
+                    Button("Switch to saved enhanced copy", action: playSavedEnhancedCopy)
+                }
+            } else {
+                if isPlayingEnhancedCopy {
+                    Section("Saved enhanced copy") {
+                        if model.downloads.originalURL(for: episode.id) != nil || !downloadedPlayback {
+                            Button("Switch to original", action: continueOriginalPlayback)
+                        }
+                    }
+                } else {
+                    Section("Original video") {
+                        Anime4KModeMenu(mode: anime4KMode, selectMode: selectAnime4KMode, title: "Anime4K on this iPhone")
+                        Button("Run device benchmark", systemImage: "gauge.with.dots.needle.67percent", action: runAnime4KBenchmark)
                     }
                 }
-            }
-            Section("Tests and setup") {
-                Button("PC connection & quality test", systemImage: "desktopcomputer") {
-                    player?.pause()
-                    showingPCSetup = true
+                if HomePCSettings.shared.pairing != nil {
+                    Button("Play on Home PC", systemImage: "desktopcomputer") {
+                        playOnPC(resolution: HomePCSettings.shared.resolution)
+                    }
+                } else {
+                    Button("Connect Home PC", systemImage: "desktopcomputer", action: openPCSetup)
                 }
-                if !usesHomePC && !preferEnhancedDownload {
-                    Button("Run device benchmark", systemImage: "gauge.with.dots.needle.67percent", action: runAnime4KBenchmark)
+                if !isPlayingEnhancedCopy, model.downloads.enhancedURL(for: episode.id) != nil {
+                    Button("Play saved enhanced copy", action: playSavedEnhancedCopy)
                 }
             }
         } label: {
@@ -874,6 +886,19 @@ struct PlayerSheet: View {
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("Playback settings")
+    }
+
+    private func playSavedEnhancedCopy() {
+        preferEnhancedDownload = true
+        forceHomePC = false
+        bypassHomePC = true
+        tearDownPlayer(deactivateAudio: false)
+        retryToken = UUID()
+    }
+
+    private func openPCSetup() {
+        player?.pause()
+        showingPCSetup = true
     }
 
     private func playOnPC(resolution: String) {
@@ -905,7 +930,6 @@ struct PlayerSheet: View {
         forceHomePC = false
         preferEnhancedDownload = false
         anime4KModeRawValue = Anime4KPlaybackMode.off.rawValue
-        isFullscreen = false
         tearDownPlayer(deactivateAudio: false)
         retryToken = UUID()
     }
@@ -940,7 +964,7 @@ struct PlayerSheet: View {
         do {
             var url: URL
             let settings = HomePCSettings.shared
-            let local = model.downloads.localURL(for: episode.id)
+            let local = model.downloads.localURL(for: episode.id, originalOnly: bypassHomePC && !preferEnhancedDownload)
             if forceHomePC || (!bypassHomePC && local == nil && !downloadedPlayback && settings.enabled && settings.pairing != nil) {
                 usesHomePC = true
                 updateDisplaySleep()

@@ -206,8 +206,8 @@ final class EpisodeDownloads: NSObject, ObservableObject {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    func localURL(for episodeID: String) -> URL? {
-        originalURL(for: episodeID) ?? enhancedURL(for: episodeID)
+    func localURL(for episodeID: String, originalOnly: Bool = false) -> URL? {
+        originalURL(for: episodeID) ?? (originalOnly ? nil : enhancedURL(for: episodeID))
     }
 
     func storeEnhancedCopy(_ file: URL, anime: Anime, episode: Episode, position: Int, resolution: String) throws {
