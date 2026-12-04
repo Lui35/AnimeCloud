@@ -216,7 +216,7 @@ final class HomePCTests: XCTestCase {
         catch { throw XCTSkip("Long-stream fixture is not running.") }
         struct Fixture: Decodable { let link: String; let duration: Double? }
         let fixture = try JSONDecoder().decode(Fixture.self, from: data)
-        guard (fixture.duration ?? 0) > 700 else { throw XCTSkip("Long-stream fixture required.") }
+        guard let duration = fixture.duration, duration > 700 else { throw XCTSkip("Long-stream fixture required.") }
         let pairing = try HomePCPairing(link: fixture.link)
         let playback = try await HomePCPlayback.create(source: URL(string: "https://example.invalid/sample.mp4")!,
             pairing: pairing, resolution: "2160")
@@ -228,7 +228,7 @@ final class HomePCTests: XCTestCase {
         item.preferredForwardBufferDuration = 6
         let player = AVPlayer(playerItem: item)
         defer { player.pause(); player.replaceCurrentItem(with: nil) }
-        for position in [632.0, 310.0, 632.0] {
+        for position in [632.0, 310.0, 632.0, duration - 180, duration - 12] {
             let sought = await player.seek(to: CMTime(seconds: position, preferredTimescale: 600),
                 toleranceBefore: .zero, toleranceAfter: .zero)
             XCTAssertTrue(sought, "Seek to \(position): \(String(describing: item.error))")
@@ -241,6 +241,39 @@ final class HomePCTests: XCTestCase {
             XCTAssertGreaterThan(player.currentTime().seconds, position + 8)
             player.pause()
         }
+    }
+
+    @MainActor
+    func testNextEpisodePreloadPromotesWithoutStoppingTheActiveEpisodeIfFixtureRunning() async throws {
+        let fixtureURL = URL(string: "http://127.0.0.1:47990/pairing")!
+        guard let data = try? await URLSession.shared.data(from: fixtureURL).0,
+              let fixture = try? JSONDecoder().decode([String: String].self, from: data),
+              let link = fixture["link"] else { throw XCTSkip("Local companion fixture is not running") }
+        let pairing = try HomePCPairing(link: link)
+        let source = URL(string: "https://example.invalid/sample.mp4")!
+        let current = try await HomePCPlayback.create(source: source, pairing: pairing, episodeID: "preload-current")
+        defer { current.stop() }
+        _ = try await current.prepare()
+        try await current.preloadNext(source: source, episodeID: "preload-next")
+        let client = HomePCClient(pairing: pairing)
+        var ready = false
+        for _ in 0..<100 {
+            let result = try await client.json("/v1/sessions/\(current.id)/preload", method: "POST",
+                body: ["source": source.absoluteString, "episode": "preload-next", "resolution": "1080"])
+            if result.status == "ready" { ready = true; break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertTrue(ready)
+        let currentStatus = try await client.json("/v1/sessions/\(current.id)")
+        XCTAssertEqual(currentStatus.status, "ready")
+        current.stop(preservePreload: true)
+        let cachedNext = try await HomePCPlayback.cached(episodeID: "preload-next", pairing: pairing, resolution: "1080")
+        let next = try XCTUnwrap(cachedNext)
+        defer { next.stop() }
+        _ = try await next.prepare()
+        XCTAssertNotEqual(next.id, current.id)
+        let nextStatus = try await client.json("/v1/sessions/\(next.id)")
+        XCTAssertEqual(nextStatus.status, "ready")
     }
 
     @MainActor

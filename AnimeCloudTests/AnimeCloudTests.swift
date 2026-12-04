@@ -912,6 +912,21 @@ final class AnimeCloudTests: XCTestCase {
     }
 
     @MainActor
+    func testFullscreenOrientationLockSurvivesPlayerTransitionsAndReleasesBothAxes() {
+        defer { PlaybackOrientation.isFullscreen = false }
+        let delegate = DownloadAppDelegate()
+        PlaybackOrientation.isFullscreen = true
+        let locked = delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil)
+        XCTAssertTrue(locked.contains(.landscapeLeft))
+        XCTAssertTrue(locked.contains(.landscapeRight))
+        XCTAssertFalse(locked.contains(.portrait))
+        PlaybackOrientation.isFullscreen = false
+        let released = delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil)
+        XCTAssertTrue(released.contains(.portrait))
+        XCTAssertTrue(released.contains(.landscapeLeft), "Exiting fullscreen must not force a horizontal stand into portrait")
+    }
+
+    @MainActor
     func testEpisodeAdvanceShortTapFiresExactlyOnce() {
         let control = EpisodeAdvanceControl(holdDuration: 0.65)
         var events: [String] = []

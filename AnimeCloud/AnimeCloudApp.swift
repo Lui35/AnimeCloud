@@ -42,6 +42,10 @@ struct AnimeCloudApp: App {
 }
 
 final class DownloadAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        PlaybackOrientation.supportedOrientations
+    }
+
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         AppModel.live.downloads.handleBackgroundEvents(identifier: identifier, completion: completionHandler)

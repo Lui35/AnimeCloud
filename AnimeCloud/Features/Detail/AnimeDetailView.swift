@@ -633,6 +633,10 @@ struct PlayerSheet: View {
     @State private var showingUpNext = false
     @State private var isPlayerVisible = true
     @State private var isFullscreen = false
+    @AppStorage("playback.prefersFullscreen") private var prefersFullscreen = false
+    @State private var restoredFullscreen = false
+    @State private var nextPreloadTask: Task<Void, Never>?
+    @State private var nextPreloadEpisodeID: String?
     @State private var showingPCSetup = false
     @StateObject private var anime4KBenchmark = Anime4KBenchmarkController()
     @StateObject private var pictureInPicture = PlaybackPictureInPicture()
@@ -666,14 +670,14 @@ struct PlayerSheet: View {
                         ZStack(alignment: .bottom) {
                             PlaybackSurface(player: player, mode: anime4KMode, pictureInPicture: pictureInPicture)
                                 .allowsHitTesting(false)
-                            PlaybackFullscreenSwipe(onSwipeDown: closePlayer) { isFullscreen = true }
+                            PlaybackFullscreenSwipe(onSwipeDown: closePlayer) { enterFullscreen() }
                             PlaybackControls(
                                 player: player,
                                 assetDuration: assetDuration,
                                 areVisible: true,
                                 onInteraction: { _ in },
                                 isFullscreen: false,
-                                toggleFullscreen: { isFullscreen = true },
+                                toggleFullscreen: { enterFullscreen() },
                                 onSwipeDown: closePlayer
                             ) {
                                 if !showingUpNext, let immediateNextEpisode {
@@ -751,7 +755,7 @@ struct PlayerSheet: View {
                     if player != nil, !isFullscreen {
                         playbackSettingsMenu
                         PlaybackOutputControls(pictureInPicture: pictureInPicture, isEnhanced: anime4KMode.preset != nil, allowsAirPlay: !usesHomePC)
-                        Button("Enter full screen", systemImage: "arrow.up.left.and.arrow.down.right") { isFullscreen = true }
+                        Button("Enter full screen", systemImage: "arrow.up.left.and.arrow.down.right") { enterFullscreen() }
                             .labelStyle(.iconOnly)
                     }
                 }
@@ -759,6 +763,10 @@ struct PlayerSheet: View {
             .interactiveDismissDisabled()
             .onAppear {
                 isPlayerVisible = true
+                if !restoredFullscreen {
+                    restoredFullscreen = true
+                    isFullscreen = prefersFullscreen
+                }
                 updateDisplaySleep()
             }
         }
@@ -796,6 +804,9 @@ struct PlayerSheet: View {
                 model.downloads.rememberCatalog(episodes, for: anime.id)
             }
         }
+        .onChange(of: isFullscreen) { _, fullscreen in
+            if !fullscreen { PlaybackOrientation.endFullscreen() }
+        }
         .fullScreenCover(isPresented: $isFullscreen) {
             FullscreenPlaybackView(
                 player: $player,
@@ -807,7 +818,10 @@ struct PlayerSheet: View {
                 continueOriginal: continueOriginalPlayback,
                 settingsMenu: playbackSettingsMenu,
                 showingPCSetup: $showingPCSetup,
-                isPresented: $isFullscreen,
+                isPresented: Binding(get: { isFullscreen }, set: { fullscreen in
+                    prefersFullscreen = fullscreen
+                    isFullscreen = fullscreen
+                }),
                 animeName: anime.name,
                 episodes: episodes,
                 episode: $episode,
@@ -949,6 +963,7 @@ struct PlayerSheet: View {
         isFullscreen = false
         isPlayerVisible = false
         tearDownPlayer()
+        PlaybackOrientation.endFullscreen()
         dismiss()
     }
 
@@ -1086,7 +1101,7 @@ struct PlayerSheet: View {
 
     private func playEpisode(_ nextEpisode: Episode) {
         guard player != nil else { return }
-        tearDownPlayer(deactivateAudio: false)
+        tearDownPlayer(deactivateAudio: false, preservePreload: true)
         if !showingUpNext {
             progressStore.clear(episodeID: episode.id)
             library.completePlayback(of: episode, anime: anime, episodes: episodesForWatchStatus)
@@ -1174,14 +1189,41 @@ struct PlayerSheet: View {
             let position = time.seconds
             Task { @MainActor in
                 guard isPlayerVisible, self.player === player, !showingUpNext else { return }
+                preloadNextEpisodeIfNeeded(position: position, duration: duration)
                 progressStore.save(episodeID: observedEpisode.id, position: position, duration: duration)
                 library.recordPlayback(of: observedEpisode, anime: anime, episodes: episodesForWatchStatus, position: position, duration: duration)
             }
         }
     }
 
-    private func tearDownPlayer(deactivateAudio: Bool = true) {
-        homePCSession?.stop()
+    private func enterFullscreen() {
+        prefersFullscreen = true
+        isFullscreen = true
+    }
+
+    private func preloadNextEpisodeIfNeeded(position: Double, duration: Double) {
+        guard usesHomePC, player?.timeControlStatus == .playing,
+              NextEpisodeTiming.isNearEnd(position: position, duration: duration, leadTime: 120),
+              let candidate = nextEpisode, !candidate.isFiller,
+              nextPreloadEpisodeID != candidate.id, let session = homePCSession else { return }
+        nextPreloadEpisodeID = candidate.id
+        nextPreloadTask = Task { @MainActor in
+            do {
+                let source = try await model.api.playback(epID: candidate.id, quality: "1").url
+                try Task.checkCancellation()
+                guard homePCSession === session else { return }
+                try await session.preloadNext(source: source, episodeID: candidate.id)
+            } catch {
+                // Speculative preparation must never interrupt the episode being watched.
+            }
+        }
+    }
+
+    private func tearDownPlayer(deactivateAudio: Bool = true, preservePreload: Bool = false) {
+        nextPreloadTask?.cancel()
+        nextPreloadTask = nil
+        nextPreloadEpisodeID = nil
+        homePCSession?.stop(preservePreload: preservePreload)
         homePCSession = nil
         playbackStatusObserver = nil
         pcItemStatusObserver = nil
@@ -1414,14 +1456,13 @@ private struct FullscreenPlaybackView<SettingsMenu: View>: View {
         .task {
             await Task.yield()
             guard !Task.isCancelled else { return }
-            PlaybackOrientation.request(.landscape)
+            PlaybackOrientation.beginFullscreen()
             scheduleControlFade()
         }
         .onDisappear {
             controlHideTask?.cancel()
             levelHideTask?.cancel()
             hardwareVolumeHideTask?.cancel()
-            PlaybackOrientation.request(.portrait)
         }
     }
 
@@ -1860,8 +1901,13 @@ struct PlaybackFullscreenSwipe: UIViewRepresentable {
     }
 }
 
-private enum PlaybackOrientation {
-    @MainActor
+@MainActor
+enum PlaybackOrientation {
+    static var isFullscreen = false
+    static var supportedOrientations: UIInterfaceOrientationMask {
+        UIDevice.current.userInterfaceIdiom == .phone && isFullscreen ? .landscape : .allButUpsideDown
+    }
+
     static var activeScene: UIWindowScene? {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
@@ -1869,17 +1915,30 @@ private enum PlaybackOrientation {
         return scenes.first { $0.windows.contains(where: \.isKeyWindow) } ?? scenes.first
     }
 
-    @MainActor
-    static func request(_ orientations: UIInterfaceOrientationMask) {
-        guard UIDevice.current.userInterfaceIdiom == .phone,
-              let scene = activeScene
-        else { return }
+    static func beginFullscreen() {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        isFullscreen = true
+        guard let scene = activeScene else { return }
+        let current = scene.interfaceOrientation
+        let saved = UIInterfaceOrientation(rawValue: UserDefaults.standard.integer(forKey: "playback.landscapeSide")) ?? .landscapeRight
+        let preferred = current.isLandscape ? current : (saved.isLandscape ? saved : .landscapeRight)
+        UserDefaults.standard.set(preferred.rawValue, forKey: "playback.landscapeSide")
+        updateControllers(in: scene)
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: preferred == .landscapeLeft ? .landscapeLeft : .landscapeRight))
+    }
 
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientations))
-        scene.windows
-            .first(where: \.isKeyWindow)?
-            .rootViewController?
-            .setNeedsUpdateOfSupportedInterfaceOrientations()
+    static func endFullscreen() {
+        isFullscreen = false
+        if let scene = activeScene { updateControllers(in: scene) }
+        // Release the lock without forcing portrait when the phone is resting horizontally.
+    }
+
+    private static func updateControllers(in scene: UIWindowScene) {
+        var controller = scene.windows.first(where: \.isKeyWindow)?.rootViewController
+        while let current = controller {
+            current.setNeedsUpdateOfSupportedInterfaceOrientations()
+            controller = current.presentedViewController
+        }
     }
 }
 

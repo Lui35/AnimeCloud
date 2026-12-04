@@ -101,6 +101,95 @@ class CompanionTests(unittest.TestCase):
             app.clear_library()
             self.assertFalse(session.directory.exists())
 
+    def test_small_audio_tail_difference_uses_on_demand_copy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = pc.Companion('ffmpeg', 'ffprobe', Path(temporary), software=True)
+            session = pc.Session(app, 'upload', episode='audio-tail', preloading=True)
+            session.duration = 1427.766667
+            session.source.write_bytes(b'fixture')
+            audio = {'codec_type': 'audio', 'codec_name': 'aac', 'profile': 'LC', 'channels': 2,
+                     'sample_rate': '44100', 'duration': '1427.620998', 'start_time': '0.000000'}
+            streams = [{'codec_type': 'video', 'avg_frame_rate': '30/1', 'duration': str(session.duration)}, audio]
+            result = subprocess.CompletedProcess([], 0, json.dumps({'streams': streams}).encode())
+            with patch.object(session, 'run_metadata', return_value=result), patch.object(pc.subprocess, 'Popen', side_effect=AssertionError('Must not prepare the full episode audio')):
+                session.prepare_stream()
+                self.assertTrue(session.lazy_audio)
+                audio['duration'] = str(session.duration - 1)
+                result.stdout = json.dumps({'streams': streams}).encode()
+                with self.assertRaisesRegex(ValueError, 'foreground preparation'):
+                    session.prepare_stream()
+            session.stop()
+
+    def test_metadata_probe_can_be_cancelled_without_waiting_for_its_timeout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = pc.Companion('ffmpeg', 'ffprobe', Path(temporary), software=True)
+            session = pc.Session(app, 'upload', episode='cancel-metadata')
+            errors = []
+            def probe():
+                try:
+                    session.run_metadata([sys.executable, '-c', 'import time; time.sleep(30)'])
+                except ValueError as error:
+                    errors.append(str(error))
+            session.worker = threading.Thread(target=probe)
+            session.worker.start()
+            for _ in range(100):
+                if session.process is not None: break
+                time.sleep(.01)
+            self.assertIsNotNone(session.process)
+            started = time.monotonic()
+            session.stop()
+            self.assertLess(time.monotonic() - started, 4)
+            self.assertFalse(session.worker.is_alive())
+            self.assertEqual(errors, ['Session stopped.'])
+
+    def test_background_source_cache_budget_can_be_released_on_promotion(self):
+        import io
+        from types import SimpleNamespace
+        payload = b'xxxxftyp' + b'x' * (pc.SourceCache.block_size * 5 - 8)
+        calls = []
+        @contextlib.contextmanager
+        def request(url, headers):
+            start, end = map(int, headers['Range'].removeprefix('bytes=').split('-'))
+            calls.append((start, end))
+            response = SimpleNamespace(status=206, read=io.BytesIO(payload[start:end+1]).read,
+                getheader=lambda key, default=None: {'Content-Range': f'bytes {start}-{end}/{len(payload)}', 'ETag': '"fixture"'}.get(key, default))
+            yield response, url, SimpleNamespace(sock=None)
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = pc.SourceCache('https://example.org/video.mp4', Path(temporary), threading.Event(), request,
+                pc.LOGGER, lambda needed: None, fetch_limit=pc.SourceCache.block_size * 2)
+            try:
+                cache.block(0)
+                cache.block(1)
+                count = len(calls)
+                with self.assertRaisesRegex(ValueError, 'byte limit'):
+                    cache.block(2)
+                self.assertEqual(len(calls), count)
+                cache.fetch_limit = None
+                self.assertEqual(cache.block(2), payload[2*cache.block_size:3*cache.block_size])
+            finally:
+                cache.close()
+
+    def test_active_and_preloaded_sessions_expire_without_touching_live_work(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = pc.Companion('ffmpeg', 'ffprobe', Path(temporary), software=True)
+            current = pc.Session(app, 'upload', episode='current-idle')
+            warm = pc.Session(app, 'upload', episode='next-idle', preloading=True)
+            app.session, app.preloaded = current, warm
+            warm.touched -= pc.SESSION_TTL + 1
+            app.expire_sessions()
+            self.assertIs(app.session, current)
+            self.assertTrue(current.directory.exists())
+            self.assertIsNone(app.preloaded)
+            self.assertFalse(warm.directory.exists())
+            warm = pc.Session(app, 'upload', episode='next-idle-again', preloading=True)
+            app.preloaded = warm
+            current.touched -= pc.SESSION_TTL + 1
+            app.expire_sessions()
+            self.assertIsNone(app.session)
+            self.assertIsNone(app.preloaded)
+            self.assertFalse(current.directory.exists())
+            self.assertFalse(warm.directory.exists())
+
     def test_metadata_failure_logs_stderr_without_private_links(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -437,6 +526,68 @@ class CompanionTests(unittest.TestCase):
                 self.assertEqual({s['codec_name'] for s in streams}, {'h264', 'aac'})
                 self.assertEqual(next(s for s in streams if s['codec_type'] == 'video')['width'], 1920)
                 self.assertEqual(request(path + '/999.ts')[0], 422)
+                # Preparing the next episode never replaces the currently watched session.
+                warm_episode = 'next-preload-fixture'
+                warm_identity = warm_episode + ':1080:aahq-v1:True'
+                warm_directory = app.library / hashlib.sha256(warm_identity.encode()).hexdigest()
+                warm_directory.mkdir()
+                shutil.copyfile(fixture, warm_directory / 'source.mp4')
+                warm_body = {'source': 'https://example.org/next.mp4', 'episode': warm_episode, 'resolution': '1080'}
+                self.assertEqual(request('/v1/sessions/' + 'f' * 64 + '/preload', 'POST', warm_body)[0], 409)
+                current = app.session
+                self.assertEqual(request(path + '/preload', 'POST', warm_body)[0], 202)
+                warm = app.preloaded
+                for _ in range(300):
+                    if warm.status != 'preparing': break
+                    time.sleep(.02)
+                self.assertEqual(warm.status, 'ready', warm.error)
+                self.assertIs(app.session, current)
+                self.assertFalse(list(warm.stream_directory.glob('*.ts')), 'Preload must not use the GPU')
+                self.assertEqual(request(path + '/preload', 'POST', warm_body)[0], 200)
+                self.assertIs(app.preloaded, warm)
+                # Ordinary close cancels both; advancing preserves only the bounded next slot.
+                self.assertEqual(request(path, 'DELETE')[0], 200)
+                self.assertTrue(warm.cancelled.is_set())
+                self.assertIsNone(app.preloaded)
+                body = {'source': 'cached', 'episode': 'seek-retry-fixture', 'playback': 'd' * 32}
+                current_id = json.loads(request('/v1/sessions', 'POST', body)[1])['id']
+                path = '/v1/sessions/' + current_id
+                for _ in range(300):
+                    if app.session.status != 'preparing': break
+                    time.sleep(.02)
+                self.assertEqual(request(path + '/preload', 'POST', warm_body)[0], 202)
+                warm = app.preloaded
+                for _ in range(300):
+                    if warm.status != 'preparing': break
+                    time.sleep(.02)
+                self.assertEqual(warm.status, 'ready', warm.error)
+                self.assertEqual(request(path, 'DELETE', {'keepPreload': 'true'})[0], 200)
+                self.assertIs(app.preloaded, warm)
+                promoted = json.loads(request('/v1/sessions', 'POST', {'source': 'cached', 'episode': warm_episode, 'playback': 'e' * 32})[1])
+                self.assertEqual(promoted['status'], 'ready')
+                self.assertIs(app.session, warm)
+                self.assertIsNone(app.preloaded)
+                self.assertNotEqual(promoted['id'], current_id)
+                self.assertEqual(request(path, 'DELETE')[0], 404)
+                # A quick reopen must wait for the old session's file writers to stop.
+                closing = app.session
+                entered, released = threading.Event(), threading.Event()
+                original_stop = closing.stop
+                def delayed_stop(*args, **kwargs):
+                    entered.set()
+                    released.wait(timeout=3)
+                    original_stop(*args, **kwargs)
+                with patch.object(closing, 'stop', side_effect=delayed_stop), ThreadPoolExecutor(max_workers=2) as executor:
+                    closing_request = executor.submit(request, '/v1/sessions/' + closing.id, 'DELETE')
+                    self.assertTrue(entered.wait(timeout=2))
+                    reopening = executor.submit(request, '/v1/sessions', 'POST', {'source': 'cached', 'episode': warm_episode, 'playback': 'f' * 32})
+                    try:
+                        time.sleep(.1)
+                        self.assertFalse(reopening.done(), 'Reopen must not race old file writers')
+                    finally:
+                        released.set()
+                    self.assertEqual(closing_request.result(timeout=5)[0], 200)
+                    self.assertEqual(reopening.result(timeout=5)[0], 201)
                 # A delayed close from an old player must not stop a reopened copy of the same episode.
                 body = {'source': 'cached', 'episode': 'seek-retry-fixture', 'playback': 'a' * 32}
                 first_id = json.loads(request('/v1/sessions', 'POST', body)[1])['id']

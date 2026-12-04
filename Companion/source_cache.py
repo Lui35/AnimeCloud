@@ -17,10 +17,12 @@ class RangeNotSupported(ValueError):
 class SourceCache:
     block_size = 256 * 1024
 
-    def __init__(self, url, directory, cancelled, request, logger, reserve, progress=None, max_bytes=1024 ** 3):
+    def __init__(self, url, directory, cancelled, request, logger, reserve, progress=None, max_bytes=1024 ** 3, fetch_limit=None):
         self.directory, self.cancelled, self.request, self.log = directory, cancelled, request, logger
         self.progress = progress
         self.closed = False
+        self.fetch_limit = fetch_limit
+        self.fetched_bytes = 0
         self.last_error = None
         self.guard = threading.Condition()
         self.busy, self.connections, self.clients = set(), set(), set()
@@ -163,6 +165,9 @@ class SourceCache:
                     data = file.read(length)
                 if len(data) != length: raise ValueError('Saved video range is incomplete.')
                 return data
+            if self.fetch_limit is not None and self.fetched_bytes + length > self.fetch_limit:
+                raise ValueError('Background preload byte limit reached; playback can continue on demand.')
+            self.fetched_bytes += length
             self.busy.add(index)
         try:
             headers = {'Range': f'bytes={start}-{start + length - 1}', 'If-Range': self.validator}

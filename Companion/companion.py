@@ -263,8 +263,8 @@ def public_source(url):
 
 class SourceConnection(http.client.HTTPSConnection):
     """Connect to the checked IP while retaining hostname certificate verification."""
-    def __init__(self, host, address):
-        super().__init__(host, timeout=20, context=ssl.create_default_context())
+    def __init__(self, host, address, timeout=20):
+        super().__init__(host, timeout=timeout, context=ssl.create_default_context())
         self.address = address
 
     def connect(self):
@@ -277,10 +277,12 @@ class SourceConnection(http.client.HTTPSConnection):
 
 
 @contextlib.contextmanager
-def source_request(url, headers):
+def source_request(url, headers, timeout=20, cancelled=None):
     for _ in range(6):
+        if cancelled is not None and cancelled.is_set():
+            raise ValueError('Video source stopped.')
         parts, address = public_source(url)
-        with contextlib.closing(SourceConnection(parts.hostname, address)) as connection:
+        with contextlib.closing(SourceConnection(parts.hostname, address, timeout=timeout)) as connection:
             path = (parts.path or '/') + ('?' + parts.query if parts.query else '')
             connection.request('GET', path, headers={'Accept-Encoding': 'identity', 'User-Agent': 'AnimeCloud/1.0 iOS', **headers})
             response = connection.getresponse()
@@ -357,8 +359,8 @@ def keep_awake():
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
 
 
-def probe(ffprobe, source, resolution=1080):
-    result = subprocess.run([ffprobe, '-v', 'error', *input_options(source),
+def probe(ffprobe, source, resolution=1080, run=subprocess.run):
+    result = run([ffprobe, '-v', 'error', *input_options(source),
                              '-show_format', '-show_streams', '-of', 'json'],
                             capture_output=True, timeout=30, check=True)
     info = json.loads(result.stdout)
@@ -418,8 +420,10 @@ def export_command(ffmpeg, source, output, duration, width, height, software, pr
 
 
 class Session:
-    def __init__(self, app, source_url, episode=None, resolution=1080, digest=None, playback=None):
+    def __init__(self, app, source_url, episode=None, resolution=1080, digest=None, playback=None, preloading=False):
         self.app = app
+        self.episode = episode
+        self.preloading = preloading
         self.resolution = resolution
         self.digest = digest
         identity = (episode or source_url) + ':' + str(resolution) + ':aahq-v1:' + str(app.software)
@@ -510,6 +514,29 @@ class Session:
     def download_progress(self, received, total):
         self.download_bytes, self.download_total = received, total
 
+    def request_source(self, url, headers):
+        return source_request(url, headers, timeout=5 if self.preloading else 20, cancelled=self.cancelled)
+
+    def run_metadata(self, command, capture_output=True, check=True, timeout=30):
+        # Metadata probes must stop immediately when the phone leaves, just like encoders.
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.process = process
+        try:
+            if self.cancelled.is_set():
+                process.terminate()
+            stdout, stderr = process.communicate(timeout=timeout)
+            if self.cancelled.is_set():
+                raise ValueError('Session stopped.')
+            if check and process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, command, stdout, stderr)
+            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+            if self.process is process:
+                self.process = None
+
     def prepare(self, source_url):
         started = time.monotonic()
         try:
@@ -518,7 +545,8 @@ class Session:
                     self.stage = 'Opening video for on-demand playback'
                     try:
                         self.source_proxy = SourceCache(source_url, self.directory, self.cancelled,
-                            source_request, LOGGER, self.app.check_space, self.download_progress, MAX_SOURCE_BYTES)
+                            self.request_source, LOGGER, self.app.check_space, self.download_progress, MAX_SOURCE_BYTES,
+                            fetch_limit=8 * 1024 ** 2 if self.preloading else None)
                         if self.cancelled.is_set():
                             self.source_proxy.close()
                             raise ValueError('Session stopped.')
@@ -528,6 +556,8 @@ class Session:
                     except RangeNotSupported as error:
                         LOGGER.warning('%s', error)
                 if not self.source.exists() and self.source_proxy is None:
+                    if self.preloading:
+                        raise ValueError('This source requires foreground preparation; background preload skipped.')
                     self.stage = 'Downloading video directly on PC'
                     self.app.check_space(MAX_SOURCE_BYTES)
                     temporary = self.directory / ('source-' + secrets.token_hex(8) + '.partial')
@@ -535,7 +565,7 @@ class Session:
                         download_source(source_url, temporary, self.cancelled, progress=self.download_progress)
                         if self.cancelled.is_set(): raise ValueError('Session stopped.')
                         self.stage = 'Checking downloaded video'
-                        probe(self.app.ffprobe, temporary, self.resolution)
+                        probe(self.app.ffprobe, temporary, self.resolution, run=self.run_metadata)
                         if self.cancelled.is_set(): raise ValueError('Session stopped.')
                         temporary.replace(self.source)
                     finally:
@@ -543,7 +573,7 @@ class Session:
                 elif self.source.exists():
                     LOGGER.info('[%s] Reusing saved PC source.', self.id[:8])
                 self.stage = 'Reading video information'
-                self.duration, self.width, self.height = probe(self.app.ffprobe, self.input, self.resolution)
+                self.duration, self.width, self.height = probe(self.app.ffprobe, self.input, self.resolution, run=self.run_metadata)
                 if self.cancelled.is_set(): raise ValueError('Session stopped.')
                 self.stage = 'Preparing continuous audio'
                 LOGGER.info('[%s] Preparing audio; duration %.1fs.', self.id[:8], self.duration)
@@ -552,10 +582,14 @@ class Session:
                 self.status = 'ready'
                 LOGGER.info('[%s] Ready for playback in %.1fs.', self.id[:8], time.monotonic() - started)
         except Exception as error:
+            if self.cancelled.is_set():
+                self.status = 'cancelled'
+                LOGGER.info('[%s] Preparation cancelled.', self.id[:8])
+                return
             if isinstance(error, subprocess.CalledProcessError) and error.stderr:
                 LOGGER.error('[%s] Process diagnostic: %s', self.id[:8], safe_error(error.stderr.decode('utf-8', errors='replace')))
             self.error = str(error) if isinstance(error, ValueError) else f'PC {self.stage.lower()} failed ({type(error).__name__}). See companion.log.'
-            LOGGER.error('[%s] %s failed: %s: %s', self.id[:8], self.stage, type(error).__name__, safe_error(error))
+            (LOGGER.info if self.preloading else LOGGER.error)('[%s] %s failed: %s: %s', self.id[:8], self.stage, type(error).__name__, safe_error(error))
             self.status = 'failed'
 
     def playlist(self):
@@ -669,6 +703,8 @@ class Session:
                     LOGGER.info('[%s] Section %s ready in %.2fs.', self.id[:8], index, time.monotonic() - render_started)
                 except (subprocess.SubprocessError, OSError):
                     temporary.unlink(missing_ok=True)
+                    if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
+                        raise ValueError('Session stopped.') from None
                     log_process_error(f'[{self.id[:8]}] Section {index} failed', self.app.cache / 'render-error.log')
                     if self.source_proxy is not None and self.source_proxy.last_error:
                         raise ValueError(self.source_proxy.last_error) from None
@@ -678,7 +714,7 @@ class Session:
             return None if prefetch_anchor is not None else self.read_segment(target)
 
     def prepare_stream(self):
-        info = subprocess.run([self.app.ffprobe, '-v', 'error', *input_options(self.input),
+        info = self.run_metadata([self.app.ffprobe, '-v', 'error', *input_options(self.input),
                                '-show_streams', '-of', 'json'],
                               capture_output=True, check=True, timeout=30)
         streams = json.loads(info.stdout)['streams']
@@ -707,13 +743,16 @@ class Session:
                           and audio_stream.get('channels') in (1, 2)
                           and int(audio_stream.get('sample_rate', 0)) in (44100, 48000)
                           and abs(float(audio_stream.get('start_time', 0))) < .001
-                          and abs(float(audio_stream.get('duration', 0)) - self.duration) < .1)
+                          and abs(float(audio_stream.get('duration', 0)) - self.duration) <= .5)
         except (ValueError, TypeError):
             copy_audio = False
-        if copy_audio and self.source_proxy is not None:
+        if copy_audio and (self.source_proxy is not None or self.preloading):
             self.lazy_audio = True
             LOGGER.info('[%s] AAC will be copied on demand; no whole-episode audio wait.', self.id[:8])
             return
+        if self.preloading:
+            raise ValueError('This audio needs foreground preparation; background preload skipped.')
+        LOGGER.info('[%s] Audio needs a continuous preparation pass before playback.', self.id[:8])
         self.app.check_space(math.ceil(self.duration * 32000) + 1024 ** 2)
         partial = self.stream_directory / 'audio.partial'
         shutil.rmtree(partial, ignore_errors=True)
@@ -978,6 +1017,7 @@ class Companion:
         self.render_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
         self.session = None
+        self.preloaded = None
         self.lock = threading.Lock()
 
     def remove_episode(self, directory):
@@ -992,14 +1032,25 @@ class Companion:
             LOGGER.warning('Episode cache cleanup deferred until next session: %s.', type(error).__name__)
 
     def clear_library(self, keep=None):
-        keep = keep.resolve() if keep is not None else None
+        keep = {path.resolve() for path in (keep if isinstance(keep, (tuple, list)) else [keep]) if path is not None}
         # Only app-created episode folders are disposable; leave all other paths intact.
         for directory in self.library.iterdir():
-            if directory != keep and re.fullmatch('[0-9a-f]{64}', directory.name) and directory.is_dir() and not directory.is_symlink():
+            if directory not in keep and re.fullmatch('[0-9a-f]{64}', directory.name) and directory.is_dir() and not directory.is_symlink():
                 marker = directory / 'last-used'
                 last_used = (marker if marker.exists() else directory).stat().st_mtime
                 if time.time() - last_used >= SESSION_TTL:
                     self.remove_episode(directory)
+
+    def expire_sessions(self):
+        with self.lock:
+            expired = self.session and self.session.export_status != 'rendering' and time.monotonic() - self.session.touched > SESSION_TTL
+            if expired:
+                self.session.stop(keep_cache=False)
+                self.session = None
+            if self.preloaded and (expired or time.monotonic() - self.preloaded.touched > SESSION_TTL):
+                self.preloaded.stop(keep_cache=False)
+                self.preloaded = None
+            self.clear_library(keep=[item.directory for item in (self.session, self.preloaded) if item])
 
     def check_space(self, needed):
         used = sum(p.stat().st_size for p in self.library.rglob('*') if p.is_file())
@@ -1040,7 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         app = self.server.app
         if self.path == '/v1/status':
-            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True, 'temporaryCache': True, 'cacheIdleSeconds': SESSION_TTL, 'prefetchSections': PREFETCH_SECTIONS, 'outputResolutions': list(OUTPUT_PROFILES), 'connectionBenchmark': True, 'renderBenchmarks': app.render_benchmarks, 'homeAddress': app.home_address})
+            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True, 'temporaryCache': True, 'cacheIdleSeconds': SESSION_TTL, 'prefetchSections': PREFETCH_SECTIONS, 'nextEpisodePreload': True, 'outputResolutions': list(OUTPUT_PROFILES), 'connectionBenchmark': True, 'renderBenchmarks': app.render_benchmarks, 'homeAddress': app.home_address})
             return
         benchmark = re.fullmatch(r'/v1/benchmark/bytes/([0-9]{1,8})', self.path)
         if benchmark:
@@ -1137,7 +1188,8 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as error:
                     self.reply(409, {'error': str(error)})
             return
-        if self.path != '/v1/sessions':
+        preload = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)/preload', self.path)
+        if self.path != '/v1/sessions' and not preload:
             self.reply(404, {'error': 'Unknown endpoint.'})
             return
         try:
@@ -1156,6 +1208,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('Invalid playback identity.')
             if resolution not in OUTPUT_PROFILES or (episode is not None and (not isinstance(episode, str) or not 1 <= len(episode) <= 512)):
                 raise ValueError('Invalid episode or resolution.')
+            if preload and (source in ('upload', 'cached') or not episode):
+                raise ValueError('Preload requires an episode and an online HTTPS link.')
             if source == 'upload':
                 if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
                     raise ValueError('Upload requires a SHA-256 checksum.')
@@ -1167,11 +1221,29 @@ class Handler(BaseHTTPRequestHandler):
             identity = (episode or source) + ':' + str(resolution) + ':aahq-v1:' + str(self.server.app.software)
             cache_id = hashlib.sha256(identity.encode()).hexdigest()
             session_id = hashlib.sha256((identity + ':' + playback).encode()).hexdigest() if playback else cache_id
-            if source == 'cached' and not (self.server.app.library / cache_id / 'source.mp4').exists():
-                self.reply(200, {'status': 'missing'})
-                return
             with self.server.app.lock:
-                previous = self.server.app.session
+                app = self.server.app
+                previous = app.session
+                warm = app.preloaded
+                if preload:
+                    if not previous or previous.id != preload[1] or previous.status != 'ready' or previous.cancelled.is_set() or previous.export_status == 'rendering':
+                        self.reply(409, {'error': 'Preload no longer belongs to the active episode.'})
+                        return
+                    if resolution != previous.resolution or episode == previous.episode:
+                        raise ValueError('Preload must target a different episode at the current quality.')
+                    if warm and warm.directory == app.library / cache_id and not warm.cancelled.is_set():
+                        self.reply(200, {'status': warm.status})
+                        return
+                    if warm:
+                        warm.stop()
+                    app.preloaded = Session(app, source, episode, resolution, preloading=True)
+                    LOGGER.info('[%s] Preparing next episode metadata (8 MiB limit; no GPU render).', app.preloaded.id[:8])
+                    self.reply(202, {'status': 'preparing'})
+                    return
+                promotable = warm and warm.directory == app.library / cache_id and warm.status == 'ready' and not warm.cancelled.is_set()
+                if source == 'cached' and not promotable and not (app.library / cache_id / 'source.mp4').exists():
+                    self.reply(200, {'status': 'missing'})
+                    return
                 if previous and previous.id == session_id and not previous.cancelled.is_set() and previous.status != 'failed':
                     self.reply(200, {'id': previous.id, 'status': previous.status})
                     return
@@ -1180,8 +1252,21 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if previous:
                     previous.stop()
-                session = Session(self.server.app, source, episode, resolution, digest, playback)
-                self.server.app.session = session
+                if promotable:
+                    session = warm
+                    app.preloaded = None
+                    session.id = session_id
+                    session.preloading = False
+                    if session.source_proxy is not None:
+                        session.source_proxy.fetch_limit = None
+                    session.touched = time.monotonic()
+                    LOGGER.info('[%s] Reusing next-episode preparation (%s).', session.id[:8], session.status)
+                else:
+                    if warm:
+                        warm.stop()
+                        app.preloaded = None
+                    session = Session(app, source, episode, resolution, digest, playback)
+                app.session = session
             self.reply(201, {'id': session.id, 'status': session.status})
         except (ValueError, KeyError, TypeError, OSError) as error:
             LOGGER.warning('Session request rejected: %s: %s', type(error).__name__, safe_error(error))
@@ -1214,8 +1299,28 @@ class Handler(BaseHTTPRequestHandler):
             if not session or self.path != '/v1/sessions/' + session.id:
                 self.reply(404, {'error': 'Session not found.'})
                 return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+            except ValueError:
+                length = -1
+            if self.headers.get('Transfer-Encoding') or not 0 <= length <= 128:
+                self.reply(400, {'error': 'Invalid close request.'})
+                return
+            try:
+                body = json.loads(self.rfile.read(length)) if length else {}
+                if not isinstance(body, dict) or body.get('keepPreload', 'false') not in ('true', 'false'):
+                    raise ValueError()
+            except (ValueError, TypeError):
+                self.reply(400, {'error': 'Invalid close request.'})
+                return
             self.server.app.session = None
-        session.stop()
+            warm = self.server.app.preloaded if body.get('keepPreload') != 'true' else None
+            if warm:
+                self.server.app.preloaded = None
+            # Reopening must not reuse these files until all old writers have stopped.
+            session.stop()
+            if warm:
+                warm.stop()
         self.reply(200, {'stopped': True})
 
 
@@ -1350,20 +1455,15 @@ def main():
                     refresh_addresses()
                     LOGGER.info('Addresses refreshed. Refresh the PC pairing page to see its address-specific QR codes.')
                 server.handle_request()
-                with app.lock:
-                    expired = app.session if app.session and app.session.export_status != 'rendering' and time.monotonic() - app.session.touched > SESSION_TTL else None
-                    if expired:
-                        app.session = None
-                if expired:
-                    expired.stop(keep_cache=False)
-                with app.lock:
-                    app.clear_library(keep=app.session.directory if app.session else None)
+                app.expire_sessions()
         except KeyboardInterrupt:
             pass
         finally:
             server.server_close()
             if app.session:
                 app.session.stop()
+            if app.preloaded:
+                app.preloaded.stop()
 
 
 if __name__ == '__main__':

@@ -188,3 +188,9 @@ The anime page's primary button uses the same resume/next-unwatched selection as
 ### Contextual player settings (v1.16.1)
 
 **Play on Home PC** uses the saved phone quality in one tap. During PC playback, the three-dot menu offers PC quality, connection testing and switching to original video. During original playback, it offers local Anime4K (Off/Fast/High Quality), the device benchmark and switching to PC. It does not offer the already-active source as a redundant action. Switching sources preserves full screen; explicit original playback bypasses saved enhanced copies. The v1.16.0 companion remains compatible.
+
+### Startup and fullscreen reliability (v1.17.0)
+
+Fixed a compatible AAC audio-tail mismatch that made some episodes scan the entire source before PC playback. Near the end of PC playback (last two minutes), the next selected non-filler episode can prepare metadata and up to 8 MiB of new source ranges in one bounded background slot. It uses no GPU while the current episode plays; the next episode's first section renders when selected. Ordinary close cancels speculative work; advancing can reuse a ready preload. The 15-minute cache grace period remains.
+
+Fullscreen retains a landscape orientation lock through next-episode and original/PC transitions. Temporary view disappearance no longer forces portrait; reopening remembers fullscreen preference and landscape side. Update both phone and companion; pairing remains valid.

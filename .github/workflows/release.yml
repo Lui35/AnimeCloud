@@ -102,13 +102,15 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
           IPA_PATH: Build/Unsigned/AnimeCloud-${{ steps.release.outputs.tag }}-unsigned.ipa
           RELEASE_NOTES: |
-            Download the unsigned IPA for LiveContainer or another compatible sideloading tool. This update simplifies the phone player menu; the v1.16.0 PC companion remains compatible and does not need restarting.
+            Update both the phone app and Windows companion. Download the unsigned IPA for LiveContainer or another compatible sideloading tool. Saved pairing and the 15-minute idle cache grace period remain intact.
 
-            Play on Home PC is now one action using the saved phone quality setting. Once PC playback starts, its menu shows PC quality, connection testing and Switch to original. Original playback instead shows local Anime4K and its device benchmark. The menu no longer repeats the current source as an action or mixes PC and device tests.
+            Fixed an overly strict audio-duration check: an AAC track ending 0.146 seconds before the video caused a whole-episode audio pass and long startup waits. Compatible small tail differences now use on-demand AAC packet copy. Metadata probes are cancellable, and closing/reopening waits for old file writers to stop before reusing cached work.
 
-            Local Anime4K choices retain Off, Fast and High Quality groups with the selected mode marked. Switching playback sources stays in full screen and resumes the saved position. An explicit original selection cannot silently fall back to a saved enhanced copy.
+            During the last two minutes of PC playback, the next selected non-filler episode can prepare metadata and up to 8 MiB of new source ranges in one background slot. It does not use the GPU, replace current playback or download a complete unsupported source. Advancing reuses a ready preload with an isolated playback identity; ordinary exit and source/quality changes cancel it. The first enhanced section still renders when selected.
 
-            Existing A+A HQ quality, 15-minute idle cache retention, three-section PC look-ahead and saved pairing are unchanged. Verify downloads with the accompanying .sha256 files.
+            Fullscreen now holds landscape orientation through episode changes, original/PC switches and temporary setup views. Exiting releases the lock without forcing portrait; reopening remembers fullscreen preference and the last landscape side for stand use. Physical-phone rotation behavior still needs device confirmation.
+
+            A+A HQ quality, Full HD/2K/4K, phone downloads and the source-specific playback menu are preserved. Extract the complete companion ZIP and run Companion/Start-Companion.cmd. Verify downloads with the .sha256 files.
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${IPA_PATH}" "${IPA_PATH}.sha256" Build/Unsigned/source.json Build/Unsigned/AnimeCloud-HomePC.zip Build/Unsigned/AnimeCloud-HomePC.zip.sha256 --clobber

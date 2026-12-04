@@ -248,6 +248,7 @@ struct HomePCResponse: Decodable {
     var isolatedPlayback: Bool?
     var persistentPairing: Bool?
     var temporaryCache: Bool?
+    var nextEpisodePreload: Bool?
     var homeAddress: String?
     var connectionBenchmark: Bool?
     var outputResolutions: [Int]?
@@ -526,17 +527,31 @@ final class HomePCPlayback {
         throw HomePCError.message("PC preparation timed out. Try original playback.")
     }
 
+    func preloadNext(source: URL, episodeID: String) async throws {
+        guard !stopped else { throw CancellationError() }
+        guard source.scheme?.lowercased() == "https", source.host != nil,
+              source.user == nil, source.password == nil else {
+            throw HomePCError.message("Preloading needs an online HTTPS video link.")
+        }
+        let capability = try await client.json("/v1/status")
+        guard capability.nextEpisodePreload == true else { return }
+        try Task.checkCancellation()
+        guard !stopped else { throw CancellationError() }
+        _ = try await client.json("/v1/sessions/\(id)/preload", method: "POST",
+            body: ["source": source.absoluteString, "episode": episodeID, "resolution": resolution])
+    }
+
     func cancelExport() async throws {
         _ = try await client.json("/v1/sessions/\(id)/export/cancel", method: "POST")
     }
 
-    func stop() {
+    func stop(preservePreload: Bool = false) {
         guard !stopped else { return }
         stopped = true
         bridge?.stop()
         bridge = nil
         let client = client, id = id
-        Task { _ = try? await client.request("/v1/sessions/\(id)", method: "DELETE") }
+        Task { _ = try? await client.request("/v1/sessions/\(id)", method: "DELETE", body: ["keepPreload": preservePreload ? "true" : "false"]) }
     }
 
     deinit { stop() }

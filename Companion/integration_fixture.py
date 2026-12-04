@@ -65,7 +65,7 @@ def main():
             shutil.copyfile(fixture, destination)
 
         @contextlib.contextmanager
-        def source_request(source, headers):
+        def source_request(source, headers, **_options):
             validate(source)
             match = re.fullmatch(r'bytes=(\d+)-(\d+)', headers.get('Range', ''))
             start, end = map(int, match.groups())
