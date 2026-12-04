@@ -52,6 +52,7 @@ struct AniListFuzzyDate: Codable, Hashable, Sendable {
 
 struct AniListMedia: Codable, Identifiable, Hashable, Sendable {
     var id: Int
+    var idMal: Int?
     var title: AniListMediaTitle
     var startDate: AniListFuzzyDate?
 }
@@ -96,7 +97,7 @@ struct AniListClient: Sendable {
             lists {
               entries {
                 id mediaId status progress
-                media { id title { romaji english native } startDate { year } }
+                media { id idMal title { romaji english native } startDate { year } }
               }
             }
           }
@@ -126,13 +127,21 @@ struct AniListClient: Sendable {
         query ($search: String!) {
           Page(page: 1, perPage: 8) {
             media(search: $search, type: ANIME) {
-              id title { romaji english native } startDate { year }
+              id idMal title { romaji english native } startDate { year }
             }
           }
         }
         """
         let result: DataShape = try await request(query: query, variables: ["search": title], token: token)
         return result.Page.media
+    }
+
+    func media(id: Int) async throws -> AniListMedia {
+        struct DataShape: Decodable { var Media: AniListMedia }
+        let result: DataShape = try await request(
+            query: "query ($id: Int!) { Media(id: $id, type: ANIME) { id idMal title { romaji english native } startDate { year } } }",
+            variables: ["id": id], token: "")
+        return result.Media
     }
 
     func save(mediaID: Int, status: AniListStatus, progress: Int?, token: String) async throws {
@@ -155,7 +164,7 @@ struct AniListClient: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         request.httpBody = try JSONSerialization.data(withJSONObject: ["query": query, "variables": variables])
 
         let (data, response) = try await session.data(for: request)
@@ -314,6 +323,8 @@ final class AniListSyncManager: ObservableObject {
         library.mergeAniListProgress(remoteProgress[anime.id] ?? 0, anime: anime, episodes: episodes)
         isApplyingRemote = false
     }
+
+    func linkedMediaID(for animeID: String) -> Int? { mappings[animeID] }
 
     private func mediaID(for anime: Anime, token: String) async throws -> Int? {
         if let mapped = mappings[anime.id] { return mapped }

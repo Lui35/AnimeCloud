@@ -148,9 +148,9 @@ final class HomePCClient: @unchecked Sendable {
     let pairing: HomePCPairing
     private let session: URLSession
 
-    init(pairing: HomePCPairing) {
+    init(pairing: HomePCPairing, configuration: URLSessionConfiguration = .ephemeral) {
         self.pairing = pairing
-        let config = URLSessionConfiguration.ephemeral
+        let config = configuration
         config.timeoutIntervalForRequest = 120
         config.timeoutIntervalForResource = 7200
         config.urlCache = nil
@@ -159,6 +159,25 @@ final class HomePCClient: @unchecked Sendable {
     }
 
     deinit { session.invalidateAndCancel() }
+
+    func media(_ path: String) async throws -> (Data, String) {
+        let deadline = ProcessInfo.processInfo.systemUptime + 30
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { throw URLError(.timedOut) }
+            do {
+                return try await request(path, timeout: min(25, remaining))
+            } catch {
+                let network = error as NSError
+                guard attempt == 0, network.domain == NSURLErrorDomain,
+                      [NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
+                       NSURLErrorNetworkConnectionLost, NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet].contains(network.code) else { throw error }
+                try await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        throw URLError(.timedOut)
+    }
 
     func request(_ path: String, method: String = "GET", body: [String: String]? = nil, timeout: TimeInterval = 120) async throws -> (Data, String) {
         guard path.hasPrefix("/v1/"), !path.contains(".."), !path.contains("?"),
@@ -375,6 +394,9 @@ final class HomePCMediaBridge: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.animecloud.homePC.media")
     private let errorLock = NSLock()
     private var upstreamError: String?
+    private var pending = [UUID: Task<Void, Never>]()
+    private var connections = [UUID: NWConnection]()
+    private var stopped = false
     var failureMessage: String? { errorLock.withLock { upstreamError } }
     private var listener: NWListener?
 
@@ -390,8 +412,19 @@ final class HomePCMediaBridge: @unchecked Sendable {
         self.listener = listener
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
+            let id = UUID()
+            let accepted = self.errorLock.withLock {
+                guard !self.stopped else { return false }
+                self.connections[id] = connection
+                return true
+            }
+            guard accepted else { connection.cancel(); return }
+            connection.stateUpdateHandler = { [weak self] state in
+                if case .failed = state { self?.finish(id) }
+                if case .cancelled = state { self?.finish(id) }
+            }
             connection.start(queue: self.queue)
-            self.receive(connection, accumulated: Data())
+            self.receive(connection, id: id, accumulated: Data())
         }
         let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
             let startState = StartState()
@@ -415,46 +448,69 @@ final class HomePCMediaBridge: @unchecked Sendable {
         return URL(string: "http://127.0.0.1:\(port)/\(secret)/v1/sessions/\(sessionID)/index.m3u8")!
     }
 
-    private func receive(_ connection: NWConnection, accumulated: Data) {
+    private func receive(_ connection: NWConnection, id: UUID, accumulated: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, complete, error in
             guard let self else { connection.cancel(); return }
             var header = accumulated
             if let data { header.append(data) }
-            guard header.count <= 8192, error == nil else { connection.cancel(); return }
+            guard header.count <= 8192, error == nil else { self.finish(id); return }
             guard header.range(of: Data("\r\n\r\n".utf8)) != nil else {
-                if complete { connection.cancel() } else { self.receive(connection, accumulated: header) }
+                if complete { self.finish(id) } else { self.receive(connection, id: id, accumulated: header) }
                 return
             }
             let fields = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n")[0].split(separator: " ")
             let prefix = "/\(self.secret)/v1/sessions/\(self.sessionID)/"
             guard fields.count == 3, fields[0] == "GET" || fields[0] == "HEAD",
-                  fields[1].hasPrefix(prefix) else { connection.cancel(); return }
+                  fields[1].hasPrefix(prefix) else { self.finish(id); return }
             let filename = String(fields[1].dropFirst(prefix.count))
             guard filename == "index.m3u8" || filename.range(of: #"^\d+\.ts$"#, options: .regularExpression) != nil else {
-                connection.cancel(); return
+                self.finish(id); return
             }
             let path = "/v1/sessions/\(self.sessionID)/\(filename)"
             let headOnly = fields[0] == "HEAD"
-            Task {
-                do {
-                    let (body, kind) = try await self.client.request(path)
-                    let response = "HTTP/1.1 200 OK\r\nContent-Type: \(kind)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-                    var data = Data(response.utf8)
-                    if !headOnly { data.append(body) }
-                    connection.send(content: data, completion: .contentProcessed { _ in connection.cancel() })
-                } catch {
-                    if (error as NSError).code != NSURLErrorCancelled {
-                        self.errorLock.withLock { self.upstreamError = "PC stream \(filename): \(error.localizedDescription)" }
+            self.errorLock.withLock {
+                guard !self.stopped else { connection.cancel(); return }
+                self.pending[id] = Task { [weak self] in
+                    guard let self else { connection.cancel(); return }
+                    defer { _ = self.errorLock.withLock { self.pending.removeValue(forKey: id) } }
+                    do {
+                        let (body, kind) = try await self.client.media(path)
+                        let response = "HTTP/1.1 200 OK\r\nContent-Type: \(kind)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                        var data = Data(response.utf8)
+                        if !headOnly { data.append(body) }
+                        connection.send(content: data, completion: .contentProcessed { [weak self] _ in self?.finish(id) })
+                    } catch {
+                        if (error as NSError).code != NSURLErrorCancelled {
+                            self.errorLock.withLock { self.upstreamError = "PC stream \(filename): \(error.localizedDescription)" }
+                        }
+                        let response = Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                        connection.send(content: response, completion: .contentProcessed { [weak self] _ in self?.finish(id) })
                     }
-                    let response = Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-                    connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
                 }
             }
         }
     }
 
-    func stop() { listener?.cancel(); listener = nil }
-    deinit { listener?.cancel() }
+    private func finish(_ id: UUID) {
+        let work = errorLock.withLock { (connections.removeValue(forKey: id), pending.removeValue(forKey: id)) }
+        work.0?.cancel()
+        work.1?.cancel()
+    }
+
+    func stop() {
+        let work = errorLock.withLock {
+            stopped = true
+            let work = (Array(connections.values), Array(pending.values))
+            connections.removeAll()
+            pending.removeAll()
+            return work
+        }
+        listener?.cancel()
+        listener = nil
+        work.1.forEach { $0.cancel() }
+        work.0.forEach { $0.cancel() }
+    }
+    deinit { stop() }
 }
 
 final class HomePCPlayback {
@@ -539,6 +595,25 @@ final class HomePCPlayback {
         guard !stopped else { throw CancellationError() }
         _ = try await client.json("/v1/sessions/\(id)/preload", method: "POST",
             body: ["source": source.absoluteString, "episode": episodeID, "resolution": resolution])
+    }
+
+    private var lastStallReport = -Double.infinity
+
+    @MainActor
+    func reportPlaybackEvent(_ kind: String, position: Double, duration: Double, error: Error?) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if kind == "stall" {
+            guard now - lastStallReport >= 30 else { return }
+            lastStallReport = now
+        }
+        let problem = error as NSError?
+        let body = ["session": id, "event": kind,
+                    "position": String(position.isFinite ? max(0, position) : 0),
+                    "duration": String(duration.isFinite ? max(0, duration) : 0),
+                    "domain": problem?.domain ?? "unknown", "code": String(problem?.code ?? 0),
+                    "detail": String((failureMessage ?? problem?.localizedDescription ?? "Player buffer stalled").prefix(600))]
+        let client = client
+        Task { _ = try? await client.json("/v1/diagnostics/playback", method: "POST", body: body) }
     }
 
     func cancelExport() async throws {

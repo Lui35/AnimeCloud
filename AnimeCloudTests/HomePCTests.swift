@@ -10,6 +10,121 @@ final class HomePCTests: XCTestCase {
         "animecloud-pc://pair?host=\(host)&port=\(port)&fingerprint=\(fingerprint)&token=\(token)"
     }
 
+    func testMediaRetriesOneTransientFailureAndDoesNotRetryAuthenticationOrCancellation() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MediaRecoveryProtocol.self]
+        let client = HomePCClient(pairing: try HomePCPairing(link: link()), configuration: configuration)
+        MediaRecoveryProtocol.reset([.failure(.networkConnectionLost), .response(200)])
+        let body = try await client.media("/v1/sessions/" + String(repeating: "a", count: 64) + "/1.ts").0
+        XCTAssertEqual(body, Data("media".utf8))
+        XCTAssertEqual(MediaRecoveryProtocol.requests.count, 2)
+        XCTAssertTrue(MediaRecoveryProtocol.requests.allSatisfy { $0.timeoutInterval <= 25 })
+        MediaRecoveryProtocol.reset([.response(401), .response(200)])
+        do { _ = try await client.media("/v1/sessions/" + String(repeating: "a", count: 64) + "/1.ts"); XCTFail("Authentication failure must be surfaced") }
+        catch { XCTAssertEqual(MediaRecoveryProtocol.requests.count, 1) }
+        MediaRecoveryProtocol.reset([.failure(.cancelled), .response(200)])
+        do { _ = try await client.media("/v1/sessions/" + String(repeating: "a", count: 64) + "/1.ts"); XCTFail("Cancellation must be surfaced") }
+        catch { XCTAssertEqual(MediaRecoveryProtocol.requests.count, 1) }
+    }
+
+    func testClosingBridgeCancelsAnAlreadyRunningPCRequest() async throws {
+        let started = expectation(description: "Upstream request started")
+        let cancelled = expectation(description: "Upstream request cancelled")
+        MediaRecoveryProtocol.reset([.hold], started: { started.fulfill() }, cancelled: { cancelled.fulfill() })
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MediaRecoveryProtocol.self]
+        let client = HomePCClient(pairing: try HomePCPairing(link: link()), configuration: configuration)
+        let bridge = HomePCMediaBridge(client: client, sessionID: String(repeating: "a", count: 64))
+        let url = try await bridge.start()
+        let request = Task { _ = try? await URLSession.shared.data(from: url) }
+        await fulfillment(of: [started], timeout: 3)
+        bridge.stop()
+        await fulfillment(of: [cancelled], timeout: 2)
+        request.cancel()
+        _ = await request.value
+    }
+
+    func testIntroTimingWindowIsConservativeAcrossEditionsAndRejectsBadIntervals() throws {
+        let longer = try XCTUnwrap(IntroSkipInterval.validated(start: 102.565, end: 192.565,
+            reference: 1432.2084, duration: 1441.273, provider: "AniSkip"))
+        XCTAssertEqual(longer.start, 111.6296, accuracy: 0.001)
+        XCTAssertEqual(longer.end, 192.565, accuracy: 0.001)
+        XCTAssertFalse(longer.contains(100))
+        XCTAssertTrue(longer.contains(120))
+        XCTAssertFalse(longer.contains(longer.end))
+        let shorter = try XCTUnwrap(IntroSkipInterval.validated(start: 20, end: 110,
+            reference: 1440, duration: 1430, provider: "Anime Skip"))
+        XCTAssertEqual(shorter.start, 20)
+        XCTAssertEqual(shorter.end, 100)
+        XCTAssertNil(IntroSkipInterval.validated(start: 20, end: 110, reference: 1440, duration: 1400, provider: "AniSkip"))
+        XCTAssertNil(IntroSkipInterval.validated(start: -.infinity, end: 110, reference: 1440, duration: 1440, provider: "AniSkip"))
+        XCTAssertNil(IntroSkipInterval.validated(start: 110, end: 20, reference: 1440, duration: 1440, provider: "AniSkip"))
+    }
+
+    func testIntroIdentityRequiresAnExactUnambiguousTitleAndYear() {
+        let anime = Anime(id: "local", name: "Black Clover", year: "2017")
+        let right = AniListMedia(id: 97940, idMal: 34572,
+            title: AniListMediaTitle(romaji: "Black Clover"), startDate: AniListFuzzyDate(year: 2017))
+        var wrong = right
+        wrong.id = 1
+        wrong.startDate = AniListFuzzyDate(year: 2026)
+        XCTAssertEqual(IntroSkipService.exactMatch(anime, candidates: [wrong, right])?.idMal, 34572)
+        XCTAssertNil(IntroSkipService.exactMatch(anime, candidates: [wrong]))
+        wrong.startDate = right.startDate
+        XCTAssertNil(IntroSkipService.exactMatch(anime, candidates: [wrong, right]))
+    }
+
+    func testIntroProviderFallbackCachingAndUnavailableServicesDoNotBlockPlayback() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [IntroFixtureProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let name = "IntroSkipTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let anime = Anime(id: "clover", name: "Black Clover", year: "2017")
+        IntroFixtureProtocol.reset(mode: .aniSkip)
+        let service = IntroSkipService(session: session, defaults: defaults)
+        let primary = await service.intro(anime: anime, episode: 42, duration: 1440)
+        XCTAssertEqual(primary?.provider, "AniSkip")
+        XCTAssertEqual(primary?.start, 100)
+        XCTAssertEqual(primary?.end, 190)
+        let count = IntroFixtureProtocol.requests.count
+        let restored = IntroSkipService(session: session, defaults: defaults)
+        let cached = await restored.intro(anime: anime, episode: 42, duration: 1440)
+        XCTAssertEqual(cached, primary)
+        XCTAssertEqual(IntroFixtureProtocol.requests.count, count, "Saved episode timings must work without another lookup")
+        XCTAssertNil(IntroFixtureProtocol.requests.first?.value(forHTTPHeaderField: "Authorization"))
+        IntroFixtureProtocol.reset(mode: .animeSkip)
+        let fallback = await service.intro(anime: anime, episode: 43, duration: 1440)
+        XCTAssertEqual(fallback?.provider, "Anime Skip")
+        XCTAssertEqual(fallback?.start, 90)
+        XCTAssertEqual(fallback?.end, 180)
+        XCTAssertTrue(IntroFixtureProtocol.requests.contains { $0.value(forHTTPHeaderField: "X-Client-ID") == IntroSkipService.sharedAnimeSkipClientID })
+        IntroFixtureProtocol.reset(mode: .unavailable)
+        let unavailable = await service.intro(anime: anime, episode: 44, duration: 1440)
+        XCTAssertNil(unavailable)
+    }
+
+    func testLiveIntroProvidersIfRequestedByLocalFixture() async throws {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:47990/live-intro.json")!)
+        request.timeoutInterval = 1
+        guard let data = try? await URLSession.shared.data(for: request).0,
+              let value = try? JSONDecoder().decode([String: Bool].self, from: data), value["enabled"] == true else {
+            throw XCTSkip("Live intro provider checks are not enabled")
+        }
+        let name = "LiveIntroTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let service = IntroSkipService(defaults: defaults)
+        let primary = await service.intro(anime: Anime(id: "live-clover", name: "Black Clover", year: "2017"),
+            episode: 42, duration: 1441.273)
+        XCTAssertEqual(primary?.provider, "AniSkip")
+        XCTAssertGreaterThan(primary?.end ?? 0, primary?.start ?? 0)
+        let fallback = try await service.animeSkip(titles: ["Black Clover"], episode: 160, duration: 1434)
+        XCTAssertEqual(fallback?.provider, "Anime Skip")
+        XCTAssertGreaterThan(fallback?.end ?? 0, fallback?.start ?? 0)
+    }
+
     func testPairingAcceptsPrivateAddressesAndRejectsMalformedOrPublicLinks() throws {
         for host in ["192.168.1.12", "10.0.0.2", "172.16.0.1", "172.31.255.254", "127.0.0.1"] {
             let pairing = try HomePCPairing(link: " \n" + link(host: host) + "\n")
@@ -277,6 +392,37 @@ final class HomePCTests: XCTestCase {
     }
 
     @MainActor
+    func testActualRenderedTailPlaybackIfFixtureRunning() async throws {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:47990/rendered-tail.json")!)
+        request.timeoutInterval = 1
+        struct TailFixture: Decodable { let url: URL; let duration: Double }
+        guard let data = try? await URLSession.shared.data(for: request).0,
+              let fixture = try? JSONDecoder().decode(TailFixture.self, from: data),
+              fixture.url.host == "127.0.0.1" else {
+            throw XCTSkip("Actual rendered tail fixture is not running")
+        }
+        let item = AVPlayerItem(url: fixture.url)
+        item.preferredForwardBufferDuration = 6
+        let player = AVPlayer(playerItem: item)
+        defer { player.pause(); player.replaceCurrentItem(with: nil) }
+        for position in [0.0, 8.0, fixture.duration - 10] {
+            let sought = await player.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                toleranceBefore: .zero, toleranceAfter: .zero)
+            XCTAssertTrue(sought)
+            player.play()
+            for _ in 0..<600 {
+                if item.status == .failed || player.currentTime().seconds > position + 7 { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            let events = item.errorLog()?.events.suffix(3).map { "\($0.errorDomain):\($0.errorStatusCode)" }.joined(separator: ", ") ?? "none"
+            XCTAssertNotEqual(item.status, .failed, "\(String(describing: item.error)); \(events)")
+            XCTAssertGreaterThan(player.currentTime().seconds, position + 7,
+                "Actual rendered tail failed at \(position); status \(item.status.rawValue), \(events)")
+            player.pause()
+        }
+    }
+
+    @MainActor
     func testPhoneFilesAreRejectedBeforePCConnection() async throws {
         let pairing = try HomePCPairing(link: link(host: "127.0.0.1"))
         for source in [URL(fileURLWithPath: "/nonexistent-phone-episode.mp4"),
@@ -334,4 +480,89 @@ final class HomePCTests: XCTestCase {
         XCTFail("PC export did not finish.")
     }
 
+}
+
+private final class MediaRecoveryProtocol: URLProtocol, @unchecked Sendable {
+    enum Step { case failure(URLError.Code), response(Int), hold }
+    private static let lock = NSLock()
+    private static var steps = [Step]()
+    private static var recorded = [URLRequest]()
+    private static var started: (() -> Void)?
+    private static var cancelled: (() -> Void)?
+    static var requests: [URLRequest] { lock.withLock { recorded } }
+    static func reset(_ values: [Step], started: (() -> Void)? = nil, cancelled: (() -> Void)? = nil) {
+        lock.withLock { steps = values; recorded = []; self.started = started; self.cancelled = cancelled }
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let work = Self.lock.withLock { () -> (Step, (() -> Void)?) in
+            Self.recorded.append(request)
+            return (Self.steps.isEmpty ? .response(500) : Self.steps.removeFirst(), Self.started)
+        }
+        work.1?()
+        switch work.0 {
+        case .failure(let code): client?.urlProtocol(self, didFailWithError: URLError(code))
+        case .response(let status):
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "video/mp2t"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("media".utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        case .hold: break
+        }
+    }
+    override func stopLoading() {
+        let callback = Self.lock.withLock { Self.cancelled }
+        callback?()
+    }
+}
+
+private final class IntroFixtureProtocol: URLProtocol, @unchecked Sendable {
+    enum Mode { case aniSkip, animeSkip, unavailable }
+    private static let lock = NSLock()
+    private static var mode = Mode.aniSkip
+    private static var recorded = [URLRequest]()
+    static var requests: [URLRequest] { lock.withLock { recorded } }
+    static func reset(mode: Mode) { lock.withLock { self.mode = mode; recorded = [] } }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let mode = Self.lock.withLock { Self.recorded.append(request); return Self.mode }
+        let host = request.url!.host!
+        let body: String
+        var status = 200
+        if mode == .unavailable { status = 429; body = "{}" }
+        else if host == "graphql.anilist.co" {
+            body = #"{"data":{"Page":{"media":[{"id":97940,"idMal":34572,"title":{"romaji":"Black Clover"},"startDate":{"year":2017}}]}}}"#
+        } else if host == "api.aniskip.com" {
+            body = mode == .aniSkip
+                ? #"{"found":true,"results":[{"skipType":"op","episodeLength":1440,"interval":{"startTime":100,"endTime":190}}]}"#
+                : #"{"found":false,"results":[]}"#
+        } else {
+            var payload = request.httpBody ?? Data()
+            if payload.isEmpty, let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buffer = [UInt8](repeating: 0, count: 2048)
+                while payload.count < 8192 {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count <= 0 { break }
+                    payload.append(contentsOf: buffer.prefix(count))
+                }
+            }
+            let json = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
+            let query = json?["query"] as? String ?? ""
+            if query.contains("searchShows") {
+                body = #"{"data":{"searchShows":[{"id":"clover-show","name":"Black Clover"},{"id":"wrong-show","name":"Black Clover Movie"}]}}"#
+            } else {
+                body = #"{"data":{"findEpisodesByShowId":[{"absoluteNumber":"43","baseDuration":1440,"timestamps":[{"at":90,"type":{"name":"Intro"}},{"at":180,"type":{"name":"Canon"}}]}]}}"#
+            }
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type":"application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

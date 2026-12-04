@@ -475,6 +475,18 @@ class CompanionTests(unittest.TestCase):
                 shutil.copyfile(fixture, destination)
 
             try:
+                diagnostic = {'session': 'a' * 64, 'event': 'failure', 'position': '1261.26', 'duration': '1441.27',
+                    'domain': 'NSURLErrorDomain', 'code': '-1005', 'detail': 'https://example.org/private.mp4?token=secret Bearer hidden'}
+                self.assertEqual(request('/v1/diagnostics/playback', 'POST', diagnostic, auth=False)[0], 401)
+                self.assertEqual(request('/v1/diagnostics/playback', 'POST', diagnostic, origin=True)[0], 401)
+                with self.assertLogs(pc.LOGGER, level='WARNING') as logs:
+                    self.assertEqual(request('/v1/diagnostics/playback', 'POST', diagnostic)[0], 200)
+                self.assertIn('1261.26s', '\n'.join(logs.output))
+                self.assertNotIn('private.mp4', '\n'.join(logs.output))
+                self.assertNotIn('secret', '\n'.join(logs.output))
+                self.assertNotIn('hidden', '\n'.join(logs.output))
+                self.assertEqual(request('/v1/diagnostics/playback', 'POST', {**diagnostic, 'position': 'NaN'})[0], 400)
+                self.assertEqual(request('/v1/diagnostics/playback', 'POST', {**diagnostic, 'detail': 'x' * 601})[0], 400)
                 self.assertEqual(request('/v1/status', auth=False)[0], 401)
                 self.assertEqual(request('/v1/status', origin=True)[0], 401)
                 self.assertEqual(request('/v1/status')[0], 200)

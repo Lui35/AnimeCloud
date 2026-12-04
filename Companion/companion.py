@@ -1162,6 +1162,30 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return
+        if self.path == '/v1/diagnostics/playback':
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if self.headers.get('Transfer-Encoding') or not 0 < length <= 8192:
+                    raise ValueError('Invalid diagnostic size.')
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict):
+                    raise ValueError('Invalid diagnostic.')
+                session = body['session']
+                event = body['event']
+                position, duration = float(body['position']), float(body['duration'])
+                domain, detail, code = body['domain'], body['detail'], int(body['code'])
+                if (not isinstance(session, str) or not re.fullmatch('[A-Za-z0-9_-]{20,64}', session)
+                        or event not in ('stall', 'failure') or not math.isfinite(position) or not math.isfinite(duration)
+                        or not 0 <= position <= 14400 or not 0 <= duration <= 14400
+                        or not isinstance(domain, str) or not re.fullmatch('[A-Za-z0-9._-]{1,128}', domain)
+                        or not isinstance(detail, str) or len(detail) > 600 or not -(2**31) <= code < 2**31):
+                    raise ValueError('Invalid diagnostic fields.')
+                LOGGER.warning('[%s] Phone %s at %.2fs / %.2fs from %s; %s:%s; %s',
+                    session[:8], event, position, duration, self.client_address[0], domain, code, safe_error(detail))
+                self.reply(200, {'accepted': True})
+            except (ValueError, KeyError, TypeError):
+                self.reply(400, {'error': 'Invalid playback diagnostic.'})
+            return
         export = re.fullmatch(r'/v1/sessions/([A-Za-z0-9_-]+)/export(/cancel)?', self.path)
         if export:
             with self.server.app.lock:

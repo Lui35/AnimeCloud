@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		3DFE78BE648444B5AEAB48EE /* IntroSkipService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EB0DBDCEE3047A2B933DB0F /* IntroSkipService.swift */; };
 		0590324AF6881C8E3FB4E309 /* DownloadEpisodeCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5944E576F6A925DB74C61F7E /* DownloadEpisodeCatalog.swift */; };
 		09ACF3D4C47DF724046E24F0 /* LaunchExperienceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC10E1E0A5A321C51718CE97 /* LaunchExperienceView.swift */; };
 		136BDFFB33DD83B5690245E4 /* EpisodeDownloads.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B4A6DBA6F90562EF9725114 /* EpisodeDownloads.swift */; };
@@ -53,6 +54,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		9EB0DBDCEE3047A2B933DB0F /* IntroSkipService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntroSkipService.swift; sourceTree = "<group>"; };
 		0DB67BB9EB8DAF4FD1C68540 /* AnimeCloudTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimeCloudTests.swift; sourceTree = "<group>"; };
 		0DE6BCD47DD2645DF72D2478 /* Anime4KVideoRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Anime4KVideoRenderer.swift; sourceTree = "<group>"; };
 		11D269F0748F849B85245188 /* WatchPlanStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchPlanStore.swift; sourceTree = "<group>"; };
@@ -196,6 +198,7 @@
 			isa = PBXGroup;
 			children = (
 				7469F355B89BCAD15B234389 /* AniListService.swift */,
+				9EB0DBDCEE3047A2B933DB0F /* IntroSkipService.swift */,
 				AB3B4E176151881D81A6D604 /* LegacyAPI.swift */,
 			);
 			path = Networking;
@@ -399,6 +402,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				5FA8106BDD5197935E4A4183 /* AniListService.swift in Sources */,
+				3DFE78BE648444B5AEAB48EE /* IntroSkipService.swift in Sources */,
 				66AD20915157D35F5F6BADAA /* Anime4KVideoRenderer.swift in Sources */,
 				62535061A530AFAC99182D61 /* AnimeCloudApp.swift in Sources */,
 				3EE7F73324406D2FD871F007 /* AnimeDetailView.swift in Sources */,

@@ -194,3 +194,13 @@ The anime page's primary button uses the same resume/next-unwatched selection as
 Fixed a compatible AAC audio-tail mismatch that made some episodes scan the entire source before PC playback. Near the end of PC playback (last two minutes), the next selected non-filler episode can prepare metadata and up to 8 MiB of new source ranges in one bounded background slot. It uses no GPU while the current episode plays; the next episode's first section renders when selected. Ordinary close cancels speculative work; advancing can reuse a ready preload. The 15-minute cache grace period remains.
 
 Fullscreen retains a landscape orientation lock through next-episode and original/PC transitions. Temporary view disappearance no longer forces portrait; reopening remembers fullscreen preference and landscape side. Update both phone and companion; pairing remains valid.
+
+### PC transfer recovery (v1.18.0)
+
+Player exit cancels accepted media connections and in-flight PC requests, helping rapid reopening avoid abandoned work. Brief connection errors receive one bounded media retry; total waiting is limited to 30 seconds. Phone stalls/failures now record their position and redacted error in companion.log. Actual Black Clover 42 tail rendering, cached reopening and AVPlayer playback passed; the originally reported physical-phone stop remains unconfirmed. Update both phone and companion for the new diagnostics.
+
+### Intro skipping (v1.18.0)
+
+A manual **Skip intro** button appears during supported openings in the small player and fullscreen, including PC-enhanced and downloaded playback. **AniSkip** provides the first lookup, with **Anime Skip** as a fallback. … → Intro skipping controls visibility and shows timing attribution. Exact anime/episode matching and conservative runtime checks avoid guessing between ambiguous titles or incompatible editions. Missing timings do not delay playback; cached timings can work offline. Timing services receive only public anime metadata, episode numbers and runtime—not video files, source links, pairing data or account tokens.
+
+Anime Skip's [official client documentation](https://github.com/anime-skip/api-client-ts#usage) permits the shared public client ID used by default; it is heavily rate-limited. Builds can override it with an AnimeSkipClientID Info.plist string. AniSkip's [official API client](https://github.com/aniskip/aniskip-extension/blob/main/src/api/aniskip-http-client/aniskip-http-client.ts) documents the MAL/episode/runtime lookup.

@@ -625,6 +625,7 @@ struct PlayerSheet: View {
     @State private var assetDuration: Double = 0
     @State private var timeObserver: Any?
     @State private var itemFailureObserver: NSObjectProtocol?
+    @State private var stallObserver: NSObjectProtocol?
     @State private var endObserver: NSObjectProtocol?
     @State private var playbackStatusObserver: NSKeyValueObservation?
     @State private var pcItemStatusObserver: NSKeyValueObservation?
@@ -638,6 +639,8 @@ struct PlayerSheet: View {
     @State private var nextPreloadTask: Task<Void, Never>?
     @State private var nextPreloadEpisodeID: String?
     @State private var showingPCSetup = false
+    @AppStorage("playback.introSkip.enabled") private var introSkipEnabled = true
+    @State private var introSkip: IntroSkipInterval?
     @StateObject private var anime4KBenchmark = Anime4KBenchmarkController()
     @StateObject private var pictureInPicture = PlaybackPictureInPicture()
     @AppStorage("playback.skipFillerEpisodes") private var skipFillerEpisodes = true
@@ -680,6 +683,9 @@ struct PlayerSheet: View {
                                 toggleFullscreen: { enterFullscreen() },
                                 onSwipeDown: closePlayer
                             ) {
+                                if introSkipEnabled, let introSkip {
+                                    IntroSkipButton(player: player, interval: introSkip)
+                                }
                                 if !showingUpNext, let immediateNextEpisode {
                                     NextEpisodeButton(
                                         player: player,
@@ -782,6 +788,14 @@ struct PlayerSheet: View {
             guard player == nil else { return }
             await preparePlayback(requestID: retryToken)
         }
+        .task(id: "\(episode.id)|\(assetDuration)|\(introSkipEnabled)") {
+            introSkip = nil
+            guard introSkipEnabled, assetDuration > 0, let number = episode.episodeNumber else { return }
+            let interval = await IntroSkipService.shared.intro(anime: anime, episode: number, duration: assetDuration,
+                linkedAniListID: model.aniList.linkedMediaID(for: anime.id))
+            guard !Task.isCancelled else { return }
+            introSkip = interval
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             displaySleep.update(isPlaybackActive: false, isAppActive: false)
         }
@@ -817,6 +831,7 @@ struct PlayerSheet: View {
                 isEnhancedCopy: isPlayingEnhancedCopy,
                 continueOriginal: continueOriginalPlayback,
                 settingsMenu: playbackSettingsMenu,
+                introSkip: introSkipEnabled ? introSkip : nil,
                 showingPCSetup: $showingPCSetup,
                 isPresented: Binding(get: { isFullscreen }, set: { fullscreen in
                     prefersFullscreen = fullscreen
@@ -893,6 +908,11 @@ struct PlayerSheet: View {
                 if !isPlayingEnhancedCopy, model.downloads.enhancedURL(for: episode.id) != nil {
                     Button("Play saved enhanced copy", action: playSavedEnhancedCopy)
                 }
+            }
+            Menu("Intro skipping") {
+                Toggle("Show Skip intro button", isOn: $introSkipEnabled)
+                if let introSkip { Text("Timings by \(introSkip.provider)") }
+                else { Text("AniSkip with Anime Skip fallback") }
             }
         } label: {
             Image(systemName: "ellipsis.circle")
@@ -1138,11 +1158,19 @@ struct PlayerSheet: View {
     }
 
     private func installFailureObserver(for item: AVPlayerItem) {
+        stallObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main) { _ in
+            Task { @MainActor in
+                guard isPlayerVisible, player?.currentItem === item else { return }
+                reportPCPlaybackEvent("stall", error: item.error)
+            }
+        }
+
         if usesHomePC {
             pcItemStatusObserver = item.observe(\.status, options: [.new]) { observed, _ in
                 guard observed.status == .failed else { return }
                 Task { @MainActor in
                     guard isPlayerVisible, player?.currentItem === observed else { return }
+                    reportPCPlaybackEvent("failure", error: observed.error)
                     let detail = homePCSession?.failureMessage ?? observed.error?.localizedDescription ?? "The player could not read the enhanced stream."
                     self.error = "The Home PC stream stopped. \(detail) Continue with the original video or try again."
                     tearDownPlayer(deactivateAudio: false)
@@ -1157,10 +1185,17 @@ struct PlayerSheet: View {
             let underlying = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             Task { @MainActor in
                 guard isPlayerVisible, player?.currentItem === item else { return }
+                reportPCPlaybackEvent("failure", error: underlying ?? item.error)
                 self.error = (usesHomePC ? homePCSession?.failureMessage : nil) ?? playbackMessage(for: underlying ?? item.error ?? PlaybackPresentationError.notPlayable)
                 tearDownPlayer(deactivateAudio: false)
             }
         }
+    }
+
+    private func reportPCPlaybackEvent(_ kind: String, error: Error?) {
+        guard usesHomePC, let player else { return }
+        homePCSession?.reportPlaybackEvent(kind, position: player.currentTime().seconds,
+            duration: player.currentItem?.duration.seconds ?? assetDuration, error: error)
     }
 
     private func installEndObserver(for item: AVPlayerItem) {
@@ -1240,6 +1275,8 @@ struct PlayerSheet: View {
             player.replaceCurrentItem(with: nil)
         }
         self.timeObserver = nil
+        if let stallObserver { NotificationCenter.default.removeObserver(stallObserver) }
+        self.stallObserver = nil
         if let itemFailureObserver { NotificationCenter.default.removeObserver(itemFailureObserver) }
         self.itemFailureObserver = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
@@ -1293,6 +1330,7 @@ private struct FullscreenPlaybackView<SettingsMenu: View>: View {
     let isEnhancedCopy: Bool
     let continueOriginal: () -> Void
     let settingsMenu: SettingsMenu
+    let introSkip: IntroSkipInterval?
     @Binding var showingPCSetup: Bool
     @Binding var isPresented: Bool
     let animeName: String
@@ -1348,6 +1386,9 @@ private struct FullscreenPlaybackView<SettingsMenu: View>: View {
                         isFullscreen: true,
                         toggleFullscreen: { isPresented = false }
                     ) {
+                        if let introSkip {
+                            IntroSkipButton(player: player, interval: introSkip)
+                        }
                         if let nextEpisode = episodes.nextEpisode(after: episode) {
                             NextEpisodeButton(
                                 player: player,
@@ -1578,6 +1619,60 @@ private struct PlayerSystemVolumeControl: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+}
+
+private struct IntroSkipButton: View {
+    let player: AVPlayer
+    let interval: IntroSkipInterval
+    @State private var position = 0.0
+    @State private var isSeeking = false
+    @State private var observer: Any?
+
+    var body: some View {
+        ZStack {
+            Color.clear.frame(width: 0, height: 0).allowsHitTesting(false)
+            if interval.contains(position) {
+                Button {
+                    guard interval.contains(player.currentTime().seconds), !isSeeking else { return }
+                    let item = player.currentItem
+                    let shouldPlay = player.timeControlStatus != .paused
+                    isSeeking = true
+                    Task { @MainActor in
+                        let finished = await player.seek(to: CMTime(seconds: interval.end, preferredTimescale: 600),
+                            toleranceBefore: .zero, toleranceAfter: .zero)
+                        if finished, player.currentItem === item, shouldPlay { player.play() }
+                        isSeeking = false
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Group {
+                            if isSeeking { ProgressView().tint(.black) }
+                            else { Image(systemName: "forward.end.fill") }
+                        }.frame(width: 18)
+                        Text("Skip intro")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 16).frame(minHeight: 44)
+                    .background(CloudTheme.cyan, in: Capsule())
+                    .foregroundStyle(.black)
+                }
+                .buttonStyle(.plain)
+                .disabled(isSeeking)
+                .accessibilityLabel(isSeeking ? "Skipping intro" : "Skip intro")
+                .accessibilityHint("Jump past the opening using \(interval.provider) timings")
+            }
+        }
+        .onAppear {
+            position = player.currentTime().seconds
+            observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { time in
+                Task { @MainActor in position = time.seconds }
+            }
+        }
+        .onDisappear {
+            if let observer { player.removeTimeObserver(observer) }
+            observer = nil
+        }
+    }
 }
 
 private struct EpisodeAdvanceButton: View {
