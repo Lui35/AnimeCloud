@@ -213,7 +213,8 @@ def connection_addresses(primary):
 def write_shader(cache):
     root = Path(__file__).resolve().parents[1] / "ThirdParty/anime4k-metal/Anime4KMetalCore/Resources/glsl"
     (cache / "anime4k.glsl").write_text("\n".join((root / name).read_text() for name in AA_HQ_SHADERS))
-SESSION_TTL = 1800
+SESSION_TTL = 15 * 60
+PREFETCH_SECTIONS = 3
 EXPORT_LEASE_SECONDS = 30
 
 
@@ -438,6 +439,12 @@ class Session:
         self.status = 'awaiting-upload' if source_url == 'upload' and not self.source.exists() else 'preparing'
         self.error = None
         self.touched = time.monotonic()
+        self.last_cache_touch = 0
+        self.prefetch_condition = threading.Condition()
+        self.prefetch_anchor = None
+        self.prefetch_ready = False
+        self.prefetch_worker = None
+        self.touch_cache()
         self.duration = 0
         self.stage = "Waiting for source"
         self.download_bytes = 0
@@ -457,6 +464,44 @@ class Session:
         self.worker = threading.Thread(target=self.prepare, args=(source_url,), daemon=True)
         if self.status != 'awaiting-upload':
             self.worker.start()
+
+    def touch_cache(self):
+        now = time.time()
+        if now - self.last_cache_touch >= 30:
+            (self.directory / 'last-used').touch()
+            self.last_cache_touch = now
+
+    def prefetch(self, index):
+        with self.prefetch_condition:
+            if self.cancelled.is_set():
+                return
+            if self.prefetch_anchor != index:
+                return  # A newer seek/request won while this section was being delivered.
+            self.prefetch_ready = True
+            if self.prefetch_worker is None:
+                self.prefetch_worker = threading.Thread(target=self.prefetch_sections, daemon=True)
+                self.prefetch_worker.start()
+            self.prefetch_condition.notify_all()
+
+    def prefetch_sections(self):
+        completed_anchor = None
+        while not self.cancelled.is_set():
+            with self.prefetch_condition:
+                self.prefetch_condition.wait_for(lambda: self.cancelled.is_set() or (self.prefetch_ready and self.prefetch_anchor != completed_anchor))
+                if self.cancelled.is_set():
+                    return
+                anchor = self.prefetch_anchor
+            for index in range(anchor + 1, min(anchor + 1 + PREFETCH_SECTIONS,
+                    math.ceil(self.duration / self.segment_seconds - 1e-9))):
+                if self.cancelled.is_set() or self.prefetch_anchor != anchor or not self.prefetch_ready:
+                    break
+                try:
+                    self.segment(index, prefetch_anchor=anchor)
+                except Exception as error:
+                    if not self.cancelled.is_set():
+                        LOGGER.warning('[%s] Look-ahead section %s deferred: %s.', self.id[:8], index, safe_error(error))
+                    break  # The actual player request can retry; never spin on a failing source.
+            completed_anchor = anchor
 
     @property
     def input(self):
@@ -529,7 +574,7 @@ class Session:
             raise ValueError("Segment exceeds the prototype size limit.")
         return data
 
-    def segment(self, index, exporting=False):
+    def segment(self, index, exporting=False, prefetch_anchor=None):
         if self.status != 'ready' or not 0 <= index < math.ceil(self.duration / self.segment_seconds - 1e-9):
             raise ValueError('Segment is not available.')
         if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
@@ -538,8 +583,11 @@ class Session:
         # Completed files are atomic and immutable; a cache hit must not queue behind GPU work.
         if target.exists():
             LOGGER.debug('[%s] Cached section %s.', self.id[:8], index)
-            return self.read_segment(target)
+            return None if prefetch_anchor is not None else self.read_segment(target)
         with self.lock, self.app.render_lock, keep_awake():
+            # A seek replaces queued look-ahead before it can claim GPU work.
+            if prefetch_anchor is not None and (self.prefetch_anchor != prefetch_anchor or not self.prefetch_ready):
+                return None
             if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):
                 raise ValueError('Session stopped.')
             target = self.stream_directory / f'{index}.ts'
@@ -627,7 +675,7 @@ class Session:
                     raise ValueError('Enhancement failed. Check NVIDIA drivers, NVENC, Vulkan and FFmpeg libplacebo support.') from None
                 finally:
                     video.unlink(missing_ok=True)
-            return self.read_segment(target)
+            return None if prefetch_anchor is not None else self.read_segment(target)
 
     def prepare_stream(self):
         info = subprocess.run([self.app.ffprobe, '-v', 'error', *input_options(self.input),
@@ -883,9 +931,11 @@ class Session:
                     self.export_error = 'The PC stopped, but its unfinished file is still in use. Try Cancel again.'
             self.export_done.set()
 
-    def stop(self, keep_cache=False):
+    def stop(self, keep_cache=True):
         LOGGER.info('[%s] Session closed; stopping its work.', self.id[:8])
         self.cancelled.set()
+        with self.prefetch_condition:
+            self.prefetch_condition.notify_all()
         self.cancel_export()
         process = self.process
         if process and process.poll() is None:
@@ -904,7 +954,13 @@ class Session:
             self.worker.join(timeout=25)
         if self.export_worker and self.export_worker.is_alive():
             self.export_worker.join(timeout=25)
-        if not keep_cache:
+        if self.prefetch_worker and self.prefetch_worker.is_alive():
+            self.prefetch_worker.join(timeout=25)
+        if keep_cache:
+            self.last_cache_touch = 0
+            self.touch_cache()
+            LOGGER.info('[%s] Cached episode retained for 15 idle minutes.', self.id[:8])
+        else:
             with self.lock:
                 self.app.remove_episode(self.directory)
 
@@ -940,7 +996,10 @@ class Companion:
         # Only app-created episode folders are disposable; leave all other paths intact.
         for directory in self.library.iterdir():
             if directory != keep and re.fullmatch('[0-9a-f]{64}', directory.name) and directory.is_dir() and not directory.is_symlink():
-                self.remove_episode(directory)
+                marker = directory / 'last-used'
+                last_used = (marker if marker.exists() else directory).stat().st_mtime
+                if time.time() - last_used >= SESSION_TTL:
+                    self.remove_episode(directory)
 
     def check_space(self, needed):
         used = sum(p.stat().st_size for p in self.library.rglob('*') if p.is_file())
@@ -981,7 +1040,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         app = self.server.app
         if self.path == '/v1/status':
-            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True, 'temporaryCache': True, 'outputResolutions': list(OUTPUT_PROFILES), 'connectionBenchmark': True, 'renderBenchmarks': app.render_benchmarks, 'homeAddress': app.home_address})
+            self.reply(200, {'name': socket.gethostname(), 'mode': 'software-test' if app.software else 'nvidia-anime4k', 'version': 1, 'apiVersion': 2, 'preset': 'A+A HQ', 'cancellableExports': True, 'isolatedPlayback': True, 'persistentPairing': True, 'temporaryCache': True, 'cacheIdleSeconds': SESSION_TTL, 'prefetchSections': PREFETCH_SECTIONS, 'outputResolutions': list(OUTPUT_PROFILES), 'connectionBenchmark': True, 'renderBenchmarks': app.render_benchmarks, 'homeAddress': app.home_address})
             return
         benchmark = re.fullmatch(r'/v1/benchmark/bytes/([0-9]{1,8})', self.path)
         if benchmark:
@@ -1015,6 +1074,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(404, {'error': 'Session expired. Start playback again.'})
                 return
             session.touched = time.monotonic()
+            session.touch_cache()
         try:
             if match[2] is None:
                 session.export_touched = time.monotonic()
@@ -1038,7 +1098,13 @@ class Handler(BaseHTTPRequestHandler):
             elif match[2] == 'index.m3u8':
                 self.reply(200, session.playlist(), 'application/vnd.apple.mpegurl')
             else:
-                self.reply(200, session.segment(int(match[2][:-3])), 'video/mp2t')
+                index = int(match[2][:-3])
+                # Update the cursor before waiting for the renderer, so old seek work is discarded.
+                with session.prefetch_condition:
+                    session.prefetch_anchor = index
+                    session.prefetch_ready = False
+                self.reply(200, session.segment(index), 'video/mp2t')
+                session.prefetch(index)
         except ValueError as error:
             self.reply(422, {'error': str(error)})
 
@@ -1113,7 +1179,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(409, {'error': 'The PC is saving another enhanced episode. Wait for it to finish.'})
                     return
                 if previous:
-                    previous.stop(keep_cache=previous.directory == self.server.app.library / cache_id)
+                    previous.stop()
                 session = Session(self.server.app, source, episode, resolution, digest, playback)
                 self.server.app.session = session
             self.reply(201, {'id': session.id, 'status': session.status})
@@ -1289,7 +1355,9 @@ def main():
                     if expired:
                         app.session = None
                 if expired:
-                    expired.stop()
+                    expired.stop(keep_cache=False)
+                with app.lock:
+                    app.clear_library(keep=app.session.directory if app.session else None)
         except KeyboardInterrupt:
             pass
         finally:

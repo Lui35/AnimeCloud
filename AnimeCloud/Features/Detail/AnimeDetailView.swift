@@ -86,8 +86,10 @@ struct AnimeDetailView: View {
             topInset: topInset
         ) {
             HStack(spacing: 12) {
-                if let first = detail?.episodes.last {
-                    Button { selectedEpisode = first } label: { Label("Start watching", systemImage: "play.fill") }
+                if let episodes = detail?.episodes, let next = model.playbackProgress.episodeToContinue(in: episodes, library: library) ?? episodes.last {
+                    Button { selectedEpisode = next } label: {
+                        Label(library.isSeen(next) ? "Watch again" : (next == episodes.last && model.playbackProgress.progress(for: next.id) == nil ? "Start watching" : "Continue watching"), systemImage: "play.fill")
+                    }
                         .buttonStyle(PrimaryCapsuleStyle())
                 }
                 LibrarySaveMenu(anime: anime, store: library, size: 48)
@@ -631,6 +633,7 @@ struct PlayerSheet: View {
     @State private var showingUpNext = false
     @State private var isPlayerVisible = true
     @State private var isFullscreen = false
+    @State private var showingPCSetup = false
     @StateObject private var anime4KBenchmark = Anime4KBenchmarkController()
     @StateObject private var pictureInPicture = PlaybackPictureInPicture()
     @AppStorage("playback.skipFillerEpisodes") private var skipFillerEpisodes = true
@@ -712,7 +715,7 @@ struct PlayerSheet: View {
                         Text(usesHomePC ? preparationMessage : (progressStore.progress(for: episode.id) == nil ? "Preparing playback…" : "Preparing your resume point…"))
                             .font(.subheadline).foregroundStyle(.white.opacity(0.7))
                         if usesHomePC {
-                            Text("Your PC uses Anime4K A+A HQ. Temporary PC files are cleared when you leave the episode.")
+                            Text("Your PC uses Anime4K A+A HQ. PC files stay for 15 idle minutes after you leave.")
                                 .font(.caption).foregroundStyle(.secondary)
                             Button("Continue original video", action: continueOriginalPlayback)
                                 .buttonStyle(.bordered)
@@ -746,15 +749,7 @@ struct PlayerSheet: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if player != nil, !isFullscreen {
-                        playbackSourceMenu
-                        if usesHomePC {
-                            Button("Use original video", systemImage: "desktopcomputer", action: continueOriginalPlayback)
-                                .labelStyle(.iconOnly)
-                        } else {
-                            Button("Run Device Benchmark", systemImage: "gauge.with.dots.needle.67percent", action: runAnime4KBenchmark)
-                                .labelStyle(.iconOnly)
-                            Anime4KModeMenu(mode: anime4KMode, selectMode: selectAnime4KMode)
-                        }
+                        playbackSettingsMenu
                         PlaybackOutputControls(pictureInPicture: pictureInPicture, isEnhanced: anime4KMode.preset != nil, allowsAirPlay: !usesHomePC)
                         Button("Enter full screen", systemImage: "arrow.up.left.and.arrow.down.right") { isFullscreen = true }
                             .labelStyle(.iconOnly)
@@ -791,6 +786,9 @@ struct PlayerSheet: View {
                 displaySleep.update(isPlaybackActive: false, isAppActive: false)
             }
         }
+        .sheet(isPresented: Binding(get: { showingPCSetup && !isFullscreen }, set: { showingPCSetup = $0 })) {
+            HomePCSetupView()
+        }
         .sheet(isPresented: $savingEnhanced) {
             HomePCSaveView(existing: homePCSession, makeSession: createPCSession) { file, resolution in
                 try model.downloads.storeEnhancedCopy(file, anime: anime, episode: episode,
@@ -807,6 +805,8 @@ struct PlayerSheet: View {
                 isHomePC: usesHomePC,
                 isEnhancedCopy: preferEnhancedDownload || (model.downloads.originalURL(for: episode.id) == nil && model.downloads.enhancedURL(for: episode.id) != nil),
                 continueOriginal: continueOriginalPlayback,
+                settingsMenu: playbackSettingsMenu,
+                showingPCSetup: $showingPCSetup,
                 isPresented: $isFullscreen,
                 animeName: anime.name,
                 episodes: episodes,
@@ -826,36 +826,63 @@ struct PlayerSheet: View {
         usesHomePC || preferEnhancedDownload || (model.downloads.originalURL(for: episode.id) == nil && model.downloads.enhancedURL(for: episode.id) != nil) ? .off : (Anime4KPlaybackMode(rawValue: anime4KModeRawValue) ?? .off)
     }
 
-    private var playbackSourceMenu: some View {
+    private var playbackSettingsMenu: some View {
         Menu {
-            if model.downloads.originalURL(for: episode.id) != nil || !downloadedPlayback {
-                Button(model.downloads.originalURL(for: episode.id) != nil ? "Play original download" : "Play original stream") {
-                    continueOriginalPlayback()
+            Section("Playback source") {
+                if model.downloads.originalURL(for: episode.id) != nil || !downloadedPlayback {
+                    Button(model.downloads.originalURL(for: episode.id) != nil ? "Play original download" : "Play original stream", action: continueOriginalPlayback)
+                }
+                if model.downloads.enhancedURL(for: episode.id) != nil {
+                    Button("Play saved enhanced copy") {
+                        preferEnhancedDownload = true
+                        forceHomePC = false
+                        bypassHomePC = true
+                        tearDownPlayer(deactivateAudio: false)
+                        retryToken = UUID()
+                    }
+                }
+                if HomePCSettings.shared.pairing != nil {
+                    Menu("Home PC · A+A HQ") {
+                        ForEach(HomePCQuality.allCases) { quality in
+                            Button(quality.title + " · " + quality.detail) { playOnPC(resolution: quality.rawValue) }
+                        }
+                    }
+                    if !isFullscreen {
+                        Button("Save enhanced copy to phone") { savingEnhanced = true }
+                    }
                 }
             }
-            if model.downloads.enhancedURL(for: episode.id) != nil {
-                Button("Play saved enhanced copy") {
-                    preferEnhancedDownload = true
-                    forceHomePC = false
-                    bypassHomePC = true
-                    tearDownPlayer(deactivateAudio: false)
-                    retryToken = UUID()
+            if !usesHomePC && !preferEnhancedDownload {
+                Menu("On-device enhancement") {
+                    ForEach(Anime4KPlaybackMode.allCases) { mode in
+                        Button(mode.fullDisplayName) { selectAnime4KMode(mode) }
+                    }
                 }
             }
-            if HomePCSettings.shared.pairing != nil {
-                Button("Play enhanced on PC · A+A HQ") {
-                    forceHomePC = true
-                    bypassHomePC = false
-                    preferEnhancedDownload = false
-                    tearDownPlayer(deactivateAudio: false)
-                    retryToken = UUID()
+            Section("Tests and setup") {
+                Button("PC connection & quality test", systemImage: "desktopcomputer") {
+                    player?.pause()
+                    showingPCSetup = true
                 }
-                Button("Save enhanced copy to phone") { savingEnhanced = true }
+                if !usesHomePC && !preferEnhancedDownload {
+                    Button("Run device benchmark", systemImage: "gauge.with.dots.needle.67percent", action: runAnime4KBenchmark)
+                }
             }
         } label: {
-            Label("Playback source", systemImage: "rectangle.on.rectangle")
-                .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+            Image(systemName: "ellipsis.circle")
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel("Playback settings")
+    }
+
+    private func playOnPC(resolution: String) {
+        HomePCSettings.shared.resolution = resolution
+        forceHomePC = true
+        bypassHomePC = false
+        preferEnhancedDownload = false
+        tearDownPlayer(deactivateAudio: false)
+        retryToken = UUID()
     }
 
     @MainActor
@@ -1190,7 +1217,7 @@ final class PlaybackDisplaySleepController: ObservableObject {
     }
 }
 
-private struct FullscreenPlaybackView: View {
+private struct FullscreenPlaybackView<SettingsMenu: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var player: AVPlayer?
     @Binding var modeRawValue: String
@@ -1199,6 +1226,8 @@ private struct FullscreenPlaybackView: View {
     let isHomePC: Bool
     let isEnhancedCopy: Bool
     let continueOriginal: () -> Void
+    let settingsMenu: SettingsMenu
+    @Binding var showingPCSetup: Bool
     @Binding var isPresented: Bool
     let animeName: String
     let episodes: [Episode]
@@ -1310,16 +1339,6 @@ private struct FullscreenPlaybackView: View {
         .overlay(alignment: .top) {
             if let player, controlsAreVisible, !benchmark.isRunning, benchmark.report == nil {
                 HStack {
-                    if !isHomePC && !isEnhancedCopy {
-                        Button { benchmark.start(player: player) } label: {
-                            Image(systemName: "gauge.with.dots.needle.67percent")
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("Run Device Benchmark")
-                        .background(.regularMaterial, in: Circle())
-                    }
-
                     VStack(spacing: 3) {
                         Text(animeName).font(.subheadline.weight(.semibold)).lineLimit(1)
                         Text(episode.name).font(.caption).lineLimit(1)
@@ -1330,13 +1349,8 @@ private struct FullscreenPlaybackView: View {
 
                     HStack(spacing: 6) {
                         PlaybackOutputControls(pictureInPicture: pictureInPicture, isEnhanced: mode.preset != nil, allowsAirPlay: !isHomePC)
-                        if isHomePC {
-                            Button(action: continueOriginal) {
-                                Image(systemName: "desktopcomputer").frame(width: 44, height: 44)
-                            }.accessibilityLabel("Home PC stream. Use original video")
-                        } else if !isEnhancedCopy {
-                            Anime4KModeMenu(mode: mode, selectMode: selectMode)
-                        }
+                        settingsMenu
+                            .simultaneousGesture(TapGesture().onEnded { controlHideTask?.cancel() })
                         Button { isPresented = false } label: {
                             Image(systemName: "arrow.down.right.and.arrow.up.left")
                                 .frame(width: 44, height: 44)
@@ -1352,6 +1366,7 @@ private struct FullscreenPlaybackView: View {
                 .transition(.opacity)
             }
         }
+        .sheet(isPresented: $showingPCSetup) { HomePCSetupView() }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: controlsAreVisible)
         .onChange(of: isEpisodeComplete) { _, complete in
             if complete {
@@ -1548,13 +1563,26 @@ private struct EpisodeAdvanceButton: View {
         }
     }
 
-    private var advanceButton: some View {
+    @ViewBuilder private var advanceButton: some View {
+        if immediateEpisode.isFiller && alternateEpisode != nil {
+            holdButton
+        } else {
+            Button(action: action) { buttonLabel }
+                .buttonStyle(.plain)
+        }
+    }
+
+    private var buttonLabel: some View {
         Label("Play Next", systemImage: "forward.fill")
             .font(.subheadline.weight(.semibold))
             .padding(.horizontal, 16)
             .frame(minHeight: 44)
             .background(immediateEpisode.isFiller ? Color.orange : .white, in: Capsule())
             .foregroundStyle(.black)
+    }
+
+    private var holdButton: some View {
+        buttonLabel
             .opacity(isPressing ? 0.7 : 1)
             .overlay {
                 Capsule()

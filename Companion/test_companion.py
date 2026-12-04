@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import http.client
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -44,6 +45,9 @@ class CompanionTests(unittest.TestCase):
             app = pc.Companion('ffmpeg', 'ffprobe', root, software=True)
             self.assertTrue(old.exists())  # A second instance must claim its port before cleanup.
             app.clear_library()
+            self.assertTrue(old.exists(), 'Recent cache must survive companion restarts')
+            os.utime(old, (time.time() - pc.SESSION_TTL - 1,) * 2)
+            app.clear_library()
             self.assertFalse(old.exists())
             current = library / ('b' * 64)
             current.mkdir()
@@ -54,6 +58,48 @@ class CompanionTests(unittest.TestCase):
             app.remove_episode(current)
             self.assertFalse(current.exists())
             with self.assertRaises(ValueError): app.remove_episode(root)
+
+    def test_lookahead_is_bounded_redirects_on_seek_and_stops_on_exit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = pc.Companion('ffmpeg', 'ffprobe', Path(temporary), software=True)
+            session = pc.Session(app, 'upload', episode='lookahead')
+            session.status, session.duration = 'ready', 600
+            rendered = []
+            first_started, release_first, finished = threading.Event(), threading.Event(), threading.Event()
+            def render(index, exporting=False, prefetch_anchor=None):
+                rendered.append(index)
+                if index == 1:
+                    first_started.set()
+                    release_first.wait(timeout=5)
+                if index == 53:
+                    finished.set()
+            with patch.object(session, 'segment', side_effect=render):
+                session.prefetch_anchor = 0
+                session.prefetch(0)
+                self.assertTrue(first_started.wait(timeout=2))
+                # A seek must discard sections 2/3 and warm only the new three-section window.
+                with session.prefetch_condition:
+                    session.prefetch_anchor = 50
+                    session.prefetch_ready = False
+                session.prefetch(0)  # A late old response must not reset the new seek cursor.
+                self.assertEqual(session.prefetch_anchor, 50)
+                session.prefetch(50)
+                release_first.set()
+                self.assertTrue(finished.wait(timeout=2))
+                session.stop()
+                self.assertEqual(rendered, [1, 51, 52, 53])
+                self.assertFalse(session.prefetch_worker.is_alive())
+                session.prefetch(80)
+                self.assertEqual(rendered, [1, 51, 52, 53])
+            self.assertTrue(session.directory.exists())
+            marker = session.directory / 'last-used'
+            # Recent use protects a cache even if its folder creation/modification time is old.
+            os.utime(session.directory, (time.time() - pc.SESSION_TTL - 1,) * 2)
+            app.clear_library()
+            self.assertTrue(marker.exists())
+            os.utime(marker, (time.time() - pc.SESSION_TTL - 1,) * 2)
+            app.clear_library()
+            self.assertFalse(session.directory.exists())
 
     def test_metadata_failure_logs_stderr_without_private_links(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -67,7 +113,7 @@ class CompanionTests(unittest.TestCase):
             self.assertEqual(session.status, 'failed')
             self.assertIn('Permission denied', '\n'.join(logs.output))
             self.assertNotIn('secret', '\n'.join(logs.output))
-            session.stop()
+            session.stop(keep_cache=False)
             self.assertFalse(session.directory.exists())
 
     def test_private_networks_include_hotspot_and_exclude_public_peers(self):
@@ -402,8 +448,17 @@ class CompanionTests(unittest.TestCase):
                 path = '/v1/sessions/' + second_id
                 directory = app.session.directory
                 self.assertEqual(request(path, 'DELETE')[0], 200)
-                self.assertFalse(directory.exists())
+                self.assertTrue(directory.exists())
                 self.assertEqual(request(path + '/0.ts')[0], 404)
+                # Reopening gets a fresh session identity and reuses the completed source/sections.
+                reopened = json.loads(request('/v1/sessions', 'POST', body)[1])['id']
+                self.assertTrue(directory.exists())
+                self.assertEqual(request('/v1/sessions/' + reopened, 'DELETE')[0], 200)
+                app.clear_library()
+                self.assertTrue(directory.exists())
+                os.utime(directory / 'last-used', (time.time() - pc.SESSION_TTL - 1,) * 2)
+                app.clear_library()
+                self.assertFalse(directory.exists())
                 # Upload a downloaded episode, reject corruption, render an offline MP4, and reuse it.
                 data = fixture.read_bytes()
                 self.assertEqual(json.loads(request('/v1/sessions', 'POST', {'source': 'cached', 'episode': 'missing-fixture'})[1])['status'], 'missing')
@@ -466,11 +521,12 @@ class CompanionTests(unittest.TestCase):
                 self.assertAlmostEqual(duration, 14, delta=.25)
                 self.assertEqual((width, height), (1920, 1080))
                 self.assertEqual(request(upload_path, 'DELETE')[0], 200)
-                # Phone copies survive; the PC has no saved episode after leaving playback.
+                # Phone copies survive; completed PC files remain during the idle grace period.
                 self.assertTrue(file.exists())
-                self.assertEqual(json.loads(request('/v1/sessions', 'POST', {'source': 'cached', 'episode': 'downloaded-fixture'})[1])['status'], 'missing')
-                # Leaving during an export stops its process before removing the working files.
-                status, response = request('/v1/sessions', 'POST', upload_body)
+                cached = json.loads(request('/v1/sessions', 'POST', {'source': 'cached', 'episode': 'downloaded-fixture'})[1])
+                self.assertNotEqual(cached['status'], 'missing')
+                # Leaving during an export stops its process but retains completed working files.
+                status, response = request('/v1/sessions', 'POST', {**upload_body, 'episode': 'closing-fixture'})
                 closing_path = '/v1/sessions/' + json.loads(response)['id']
                 self.assertEqual(request(closing_path + '/source', 'PUT', data)[0], 200)
                 closing_directory = app.session.directory
@@ -484,7 +540,8 @@ class CompanionTests(unittest.TestCase):
                     self.assertIsNotNone(closing_process)
                     self.assertEqual(request(closing_path, 'DELETE')[0], 200)
                     self.assertIsNotNone(closing_process.poll())
-                    self.assertFalse(closing_directory.exists())
+                    self.assertTrue(closing_directory.exists())
+                    self.assertFalse((closing_directory / 'enhanced.partial').exists())
                 self.assertEqual(request('/v1/sessions', 'POST', {**upload_body, 'resolution': '9999'})[0], 400)
             finally:
                 server.shutdown()

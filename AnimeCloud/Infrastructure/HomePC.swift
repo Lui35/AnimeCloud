@@ -605,7 +605,7 @@ struct HomePCSetupView: View {
                             Text("\(quality.detail), preserving the video’s aspect ratio.").foregroundStyle(.secondary)
                         }
                     } header: { Text("Playback") } footer: {
-                        Text("A+A HQ is the PC preset at every resolution. Quality changes apply to the next episode session. PC episode files are temporary; phone downloads stay intact.")
+                        Text("A+A HQ is the PC preset at every resolution. Quality changes apply to the next episode session. PC episode files stay for 15 idle minutes after you leave, so you can return or adjust settings. The PC prepares up to three sections ahead during playback. Phone downloads stay intact.")
                     }
                     Section {
                         Button { runBenchmark() } label: { Label("Find best quality", systemImage: "speedometer") }.disabled(isBusy)
@@ -863,7 +863,7 @@ struct HomePCSaveView: View {
                 Text("Save enhanced copy").font(.title2.bold())
                 Text(message).multilineTextAlignment(.center)
                 if !finished && !failed { ProgressView(value: progress).accessibilityLabel("PC enhancement progress") }
-                Text("Keep AnimeCloud open for the transfer. Your original stays intact. Temporary PC files are cleared when this session ends.")
+                Text("Keep AnimeCloud open for the transfer. Your original stays intact. PC files are kept for 15 idle minutes after you leave.")
                     .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if !finished && !failed {
                     Text("Cancel stops the PC render and the phone transfer.")
@@ -952,7 +952,7 @@ struct HomePCSaveView: View {
                         try Task.checkCancellation()
                         try store(file, playback.resolution)
                         progress = 1
-                        message = "Saved. Choose Play saved enhanced copy in Playback source, or open it from Downloads. The PC can be off."
+                        message = "Saved. Choose Play saved enhanced copy in Playback settings, or open it from Downloads. The PC can be off."
                         finished = true
                         return
                     }
