@@ -10,7 +10,6 @@ import ssl
 import subprocess
 import tempfile
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -32,14 +31,17 @@ def main(intro_ui=False):
         app = pc.Companion(shutil.which('ffmpeg'), shutil.which('ffprobe'), root, software=True)
         app.token = token
         app.progressive = True
-        delayed = set()
+        blocked_session = None
         original_segment = pc.Session.segment
 
         def segment(session, index, *args, **kwargs):
-            if intro_ui and kwargs.get('warming') and session.episode == 'ui-second' and index not in delayed:
-                delayed.add(index)
-                print(f'Delaying cold intro transfer for section {index}', flush=True)
-                time.sleep(7)
+            nonlocal blocked_session
+            if intro_ui and kwargs.get('warming') and session.episode == 'ui-second':
+                if blocked_session is None:
+                    blocked_session = session.id
+                    print('Speculative intro transfers are unavailable for the cold session.', flush=True)
+                if blocked_session == session.id:
+                    raise pc.WarmBusy('Fixture: no headroom for background intro preparation.')
             return original_segment(session, index, *args, **kwargs)
 
         api = ThreadingHTTPServer(('127.0.0.1', 47991), pc.Handler)

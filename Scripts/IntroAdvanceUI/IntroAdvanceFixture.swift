@@ -15,8 +15,14 @@ struct IntroAdvanceFixture: View {
         defaults: UserDefaults(suiteName: "intro.advance.ui.fixture")!
     )
     let anime = Anime(id: "intro-advance-fixture", name: "Intro Advance Fixture")
-    let first = Episode(id: "ui-first", name: "Episode 1")
-    let second = Episode(id: "ui-second", name: "Episode 2")
+    private var fullscreen: Bool { ProcessInfo.processInfo.arguments.contains("--intro-advance-fullscreen") }
+    private var first: Episode { fixtureEpisode(1, "first") }
+    private var second: Episode { fixtureEpisode(2, "second") }
+    private var third: Episode { fixtureEpisode(3, "third") }
+
+    private func fixtureEpisode(_ number: Int, _ name: String) -> Episode {
+        Episode(id: "ui-\(name)\(fullscreen ? "-fullscreen" : "")", name: "Episode \(number)")
+    }
 
     var body: some View {
         VStack {
@@ -29,7 +35,7 @@ struct IntroAdvanceFixture: View {
         }
         .preferredColorScheme(.dark)
         .fullScreenCover(item: $presented) { episode in
-            PlayerSheet(anime: anime, initialEpisode: episode, episodes: [second, first],
+            PlayerSheet(anime: anime, initialEpisode: episode, episodes: [third, second, first],
                         library: model.library, progressStore: model.playbackProgress)
                 .environmentObject(model)
         }
@@ -41,20 +47,22 @@ struct IntroAdvanceFixture: View {
                 HomePCSettings.shared.useHotspot = false
                 HomePCSettings.shared.enabled = true
                 HomePCSettings.shared.resolution = "1080"
-                UserDefaults.standard.set(false, forKey: "playback.prefersFullscreen")
+                UserDefaults.standard.set(fullscreen, forKey: "playback.prefersFullscreen")
+                UserDefaults.standard.set(18, forKey: NextEpisodeTiming.storageKey(for: anime.id))
                 UserDefaults.standard.set(true, forKey: "playback.introSkip.enabled")
                 struct Timing: Codable { let saved: Date; let interval: IntroSkipInterval }
                 let opening = IntroSkipInterval(start: 0, end: 30, referenceDuration: 72, provider: "UI fixture")
-                let ending = IntroSkipInterval(start: 40, end: 69, referenceDuration: 72, provider: "UI fixture")
+                let firstEnding = IntroSkipInterval(start: fullscreen ? 60 : 40, end: 70, referenceDuration: 72, provider: "UI fixture")
+                let secondEnding = IntroSkipInterval(start: 40, end: 58, referenceDuration: 72, provider: "UI fixture")
                 let data = try JSONEncoder().encode([
                     "intro-advance-fixture|1|72": Timing(saved: Date(), interval: opening),
                     "intro-advance-fixture|2|72": Timing(saved: Date(), interval: opening),
-                    "intro-advance-fixture|1|72|ed": Timing(saved: Date(), interval: ending),
-                    "intro-advance-fixture|2|72|ed": Timing(saved: Date(), interval: ending)
+                    "intro-advance-fixture|1|72|ed": Timing(saved: Date(), interval: firstEnding),
+                    "intro-advance-fixture|2|72|ed": Timing(saved: Date(), interval: secondEnding)
                 ])
                 UserDefaults.standard.set(data, forKey: "playback.introTimings.v1")
                 model.playbackProgress.clearAll()
-                model.playbackProgress.save(episodeID: first.id, position: 44, duration: 72)
+                model.playbackProgress.save(episodeID: first.id, position: fullscreen ? 61 : 44, duration: 72)
                 ready = true
             } catch { self.error = error.localizedDescription }
         }

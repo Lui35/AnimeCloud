@@ -686,8 +686,8 @@ struct PlayerSheet: View {
                                 onSwipeDown: closePlayer
                             ) {
                                 HStack(alignment: .bottom, spacing: 16) {
-                                    if let visibleIntroSkip {
-                                        IntroSkipButton(player: player, interval: visibleIntroSkip, isReady: introSkipReady)
+                                    if introSkipEnabled, let introSkip {
+                                        IntroSkipButton(player: player, interval: introSkip)
                                     }
                                     Spacer(minLength: 16)
                                     if !showingUpNext, let immediateNextEpisode {
@@ -854,13 +854,12 @@ struct PlayerSheet: View {
                 modeRawValue: $anime4KModeRawValue,
                 benchmark: anime4KBenchmark,
                 pictureInPicture: pictureInPicture,
-                isHomePC: usesHomePC,
+                isHomePC: $usesHomePC,
                 isEnhancedCopy: isPlayingEnhancedCopy,
                 continueOriginal: continueOriginalPlayback,
                 settingsMenu: playbackSettingsMenu,
-                introSkip: visibleIntroSkip,
-                introSkipReady: introSkipReady,
-                outroSkip: outroSkip,
+                introSkip: $introSkip,
+                outroSkip: $outroSkip,
                 showingPCSetup: $showingPCSetup,
                 isPresented: Binding(get: { isFullscreen }, set: { fullscreen in
                     prefersFullscreen = fullscreen
@@ -887,14 +886,6 @@ struct PlayerSheet: View {
     private var isPlayingEnhancedCopy: Bool {
         preferEnhancedDownload || (!bypassHomePC && model.downloads.originalURL(for: episode.id) == nil && model.downloads.enhancedURL(for: episode.id) != nil)
     }
-
-    private var visibleIntroSkip: IntroSkipInterval? {
-        guard introSkipEnabled else { return nil }
-        if usesHomePC, case .failed = introPreparation { return nil }
-        return introSkip
-    }
-
-    private var introSkipReady: Bool { !usesHomePC || introPreparation == .ready }
 
     private var playbackSettingsMenu: some View {
         Menu {
@@ -1294,6 +1285,8 @@ struct PlayerSheet: View {
     }
 
     private func tearDownPlayer(deactivateAudio: Bool = true, preservePreload: Bool = false) {
+        introSkip = nil
+        outroSkip = nil
         nextPreloadTask?.cancel()
         nextPreloadTask = nil
         nextPreloadEpisodeID = nil
@@ -1365,13 +1358,13 @@ private struct FullscreenPlaybackView<SettingsMenu: View>: View {
     @Binding var modeRawValue: String
     @ObservedObject var benchmark: Anime4KBenchmarkController
     let pictureInPicture: PlaybackPictureInPicture
-    let isHomePC: Bool
+    @Binding var isHomePC: Bool
     let isEnhancedCopy: Bool
     let continueOriginal: () -> Void
     let settingsMenu: SettingsMenu
-    let introSkip: IntroSkipInterval?
-    let introSkipReady: Bool
-    let outroSkip: IntroSkipInterval?
+    @Binding var introSkip: IntroSkipInterval?
+    @Binding var outroSkip: IntroSkipInterval?
+    @AppStorage("playback.introSkip.enabled") private var introSkipEnabled = true
     @Binding var showingPCSetup: Bool
     @Binding var isPresented: Bool
     let animeName: String
@@ -1428,8 +1421,8 @@ private struct FullscreenPlaybackView<SettingsMenu: View>: View {
                         toggleFullscreen: { isPresented = false }
                     ) {
                         HStack(alignment: .bottom, spacing: 16) {
-                            if let introSkip {
-                                IntroSkipButton(player: player, interval: introSkip, isReady: introSkipReady)
+                            if introSkipEnabled, let introSkip {
+                                IntroSkipButton(player: player, interval: introSkip)
                             }
                             Spacer(minLength: 16)
                             if let nextEpisode = episodes.nextEpisode(after: episode) {
@@ -1681,23 +1674,18 @@ private enum IntroSkipPreparation: Equatable {
 private struct IntroSkipButton: View {
     let player: AVPlayer
     let interval: IntroSkipInterval
-    let isReady: Bool
     @State private var position = 0.0
-    @State private var isSeeking = false
-    @State private var skipRequested = false
+    @State private var seekID: UUID?
     @State private var observer: Any?
 
     var body: some View {
         ZStack {
             Color.clear.frame(width: 0, height: 0).allowsHitTesting(false)
             if interval.contains(position) {
-                Button {
-                    if isReady { seekPastIntro() }
-                    else { skipRequested = true }
-                } label: {
+                Button(action: seekPastIntro) {
                     HStack(spacing: 8) {
                         Group {
-                            if isSeeking || skipRequested { ProgressView().tint(.black) }
+                            if seekID != nil { ProgressView().tint(.black) }
                             else { Image(systemName: "forward.end.fill") }
                         }.frame(width: 18)
                         Text("Skip intro")
@@ -1708,10 +1696,10 @@ private struct IntroSkipButton: View {
                     .foregroundStyle(.black)
                 }
                 .buttonStyle(.plain)
-                .disabled(isSeeking || skipRequested)
+                .disabled(seekID != nil)
                 .accessibilityIdentifier("intro-skip")
-                .accessibilityLabel(skipRequested ? "Preparing intro skip" : (isSeeking ? "Skipping intro" : "Skip intro"))
-                .accessibilityHint(isReady ? "Jump past the opening" : "Skip once the video after the intro is ready")
+                .accessibilityLabel(seekID == nil ? "Skip intro" : "Skipping intro")
+                .accessibilityHint("Jump past the opening")
             }
         }
         .onAppear {
@@ -1724,26 +1712,27 @@ private struct IntroSkipButton: View {
             if let observer { player.removeTimeObserver(observer) }
             observer = nil
         }
-        .onChange(of: position) { _, current in
-            if !interval.contains(current) { skipRequested = false }
-        }
-        .onChange(of: isReady) { _, ready in
-            guard ready, skipRequested else { return }
-            skipRequested = false
-            seekPastIntro()
-        }
     }
 
     private func seekPastIntro() {
-        guard interval.contains(player.currentTime().seconds), !isSeeking else { return }
-        let item = player.currentItem
+        guard interval.contains(player.currentTime().seconds), seekID == nil, let item = player.currentItem else { return }
         let shouldPlay = player.timeControlStatus != .paused
-        isSeeking = true
+        let requestID = UUID()
+        seekID = requestID
         Task { @MainActor in
+            // A normal seek uses locally prepared media when available and requests missing sections at playback priority.
+            let timeout = Task { @MainActor in
+                try await Task.sleep(for: .seconds(12))
+                guard seekID == requestID else { return }
+                seekID = nil
+                if player.currentItem === item { item.cancelPendingSeeks() }
+            }
             let finished = await player.seek(to: CMTime(seconds: interval.end, preferredTimescale: 600),
                 toleranceBefore: .zero, toleranceAfter: .zero)
+            timeout.cancel()
+            guard seekID == requestID else { return }
+            seekID = nil
             if finished, player.currentItem === item, shouldPlay { player.play() }
-            isSeeking = false
         }
     }
 }
