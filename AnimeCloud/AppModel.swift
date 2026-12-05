@@ -176,10 +176,12 @@ final class AppModel: ObservableObject {
     func connectAniList() async -> Bool {
         await loadCatalog()
         do {
-            try await aniList.connect(library: library, catalog: knownAnime)
+            try await aniList.connect(library: library, catalog: knownAnime) { anime in
+                try await self.api.animeDetail(id: anime.id).episodes
+            }
             message = AppMessage(
                 title: "AniList connected",
-                detail: "Your AniList library was downloaded first. Nothing was uploaded during this first connection. Future Anime Cloud changes will sync automatically."
+                detail: "Your library and episode progress were synchronized automatically. You do not need to open each anime."
             )
             return true
         } catch {
@@ -193,6 +195,7 @@ final class AppModel: ObservableObject {
             message = AppMessage(title: "Connect AniList first", detail: "Open the AniList setting and authorize your account.")
             return
         }
+        aniList.markDirty()
         await synchronizeAniList(uploadIfDirty: true, showResult: true)
     }
 
@@ -238,8 +241,11 @@ final class AppModel: ObservableObject {
     }
 
     private func synchronizeAniList(uploadIfDirty: Bool, showResult: Bool) async {
+        await loadCatalog()
         do {
-            try await aniList.synchronize(library: library, catalog: knownAnime, uploadIfDirty: uploadIfDirty)
+            try await aniList.synchronize(library: library, catalog: knownAnime, uploadIfDirty: uploadIfDirty) { anime in
+                try await self.api.animeDetail(id: anime.id).episodes
+            }
             if showResult {
                 message = AppMessage(
                     title: "AniList synced",

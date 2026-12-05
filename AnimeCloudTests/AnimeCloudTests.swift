@@ -854,6 +854,34 @@ final class AnimeCloudTests: XCTestCase {
         XCTAssertEqual(restored.highestWatchedEpisode(forAnimeID: anime.id), 5)
     }
 
+    @MainActor
+    func testAniListBulkSyncResolvesLegacySeenEpisodesWithoutOpeningTitles() async throws {
+        let suiteName = "AnimeCloudTests.aniListBulk.\(UUID())"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = LibraryStore(defaults: defaults)
+        defaults.set(try JSONEncoder().encode(["first": 3]), forKey: "anilist.remoteProgress")
+        let sync = AniListSyncManager(defaults: defaults)
+        let first = Anime(id: "first", name: "First")
+        let second = Anime(id: "second", name: "Second")
+        let episodes = [Episode(id: "first-3", name: "Episode 3"), Episode(id: "second-5", name: "Episode 5")]
+        store.setCategory(.watchingNow, for: first)
+        store.setCategory(.watched, for: second)
+        for episode in episodes { store.markSeen(episode) }
+        var loaded: [String] = []
+        store.onChange = { XCTAssertTrue(sync.isApplyingRemote) }
+        try await sync.restoreEpisodeProgress(library: store, candidates: [first, second]) { anime in
+            loaded.append(anime.id)
+            return episodes.filter { $0.id.hasPrefix(anime.id) } + (anime.id == first.id ? [Episode(id: "first-1", name: "Episode 1")] : [])
+        }
+        XCTAssertEqual(Set(loaded), [first.id, second.id])
+        XCTAssertEqual(store.highestWatchedEpisode(forAnimeID: first.id), 3)
+        XCTAssertTrue(store.isSeen(Episode(id: "first-1", name: "Episode 1")))
+        XCTAssertTrue(LibraryStore(defaults: defaults).isSeen(Episode(id: "first-1", name: "Episode 1")))
+        XCTAssertEqual(store.highestWatchedEpisode(forAnimeID: second.id), 5)
+        XCTAssertFalse(sync.hasPendingChanges, "Restoring episode context must not schedule another AniList sync")
+    }
+
     func testAniListStatusAndConservativeTitleNormalization() {
         XCTAssertEqual(AniListStatus.current.libraryCategory, .watchingNow)
         XCTAssertEqual(AniListStatus.planning.libraryCategory, .watchLater)

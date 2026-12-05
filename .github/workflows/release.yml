@@ -102,15 +102,11 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
           IPA_PATH: Build/Unsigned/AnimeCloud-${{ steps.release.outputs.tag }}-unsigned.ipa
           RELEASE_NOTES: |
-            Update both phone and Windows companion. Download the unsigned IPA for LiveContainer or another compatible sideloading tool. Pairing, A+A HQ quality and the 15-minute cache grace period remain intact.
+            AniList now syncs library statuses and watched-episode progress when you connect, without opening each anime. Existing connections can use You → AniList sync → Sync AniList now to run the complete sync.
 
-            A manual Skip intro button now appears during supported openings in the small player and full screen, for original, saved and PC-enhanced playback. AniSkip is the first timing source, with Anime Skip as fallback. Exact title/episode matching, conservative runtime checks and cached timings help avoid incorrect skips. Missing timing data never blocks playback. Control the button under … → Intro skipping. Neither provider receives video files, source URLs, pairing credentials or account tokens. Anime Skip uses its officially permitted, heavily rate-limited shared public client ID.
+            Sync downloads AniList first, resolves episode records across your library, then uploads merged local statuses and progress. Ambiguous title matches are skipped and Favorites remain local. Progress is shown while titles are processed.
 
-            Closing the player now cancels accepted loopback connections and already-running PC media requests. Media GETs retry one transient connection failure within a 30-second total deadline. Authentication, certificate failures, application errors and cancellation are not retried. Phone stalls/failures report position and redacted errors to companion.log, including after close.
-
-            Black Clover 42's actual final sections passed 4K A+A HQ rendering, cached reopening and AVPlayer playback/seeking. The original physical-phone stop was not reproduced; recovery and diagnostics are improved without claiming its cause was established. Landscape persistence, next-episode preparation and the contextual source menu are preserved.
-
-            Both live intro services and the app/recovery checks passed. Verify downloads with the .sha256 files.
+            This is a phone-side update; the existing Windows companion remains compatible. Live AniList account synchronization has not been verified. Download the unsigned IPA for LiveContainer or another compatible sideloading tool, and verify it with the SHA-256 checksum.
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${IPA_PATH}" "${IPA_PATH}.sha256" Build/Unsigned/source.json Build/Unsigned/AnimeCloud-HomePC.zip Build/Unsigned/AnimeCloud-HomePC.zip.sha256 --clobber

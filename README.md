@@ -141,7 +141,7 @@ The app displays the original guide, source citations, and Google's search sugge
 
 1. Create an AniList API client with `animecloud://anilist-auth` as its redirect URL.
 2. In AnimeCloud, open **You → AniList sync**, enter the numeric client ID, and authorize.
-3. The first connection downloads existing AniList state before any upload. Later local changes synchronize after another download-first merge.
+3. Connecting downloads existing AniList state, loads episode records for library titles automatically, and uploads merged local statuses and watched progress. You do not need to open each anime. Later local changes synchronize after another download-first merge.
 
 AniList exposes aggregate episode progress, so AnimeCloud sends the highest watched episode while retaining the detailed watched-episode set locally. Favorites remain local. Exact title/year matches are linked automatically; ambiguous matches are skipped. OAuth access tokens are stored in the iOS Keychain.
 

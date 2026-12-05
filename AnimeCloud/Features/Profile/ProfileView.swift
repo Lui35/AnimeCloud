@@ -202,7 +202,7 @@ private struct AniListSetupView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Label("Safe synchronization", systemImage: "shield.checkered")
                                 .font(.headline).foregroundStyle(CloudTheme.cyan)
-                            Text("Every sync downloads AniList first. The first connection never uploads, and ambiguous title matches are skipped.")
+                            Text("Connecting syncs your library and episode progress automatically. Every sync downloads AniList first, then uploads pending local changes. Ambiguous title matches are skipped.")
                                 .font(.caption).foregroundStyle(CloudTheme.muted)
                             Text("Favorites remain an Anime Cloud-only category. Watching, planning, completed, and episode progress synchronize with AniList.")
                                 .font(.caption).foregroundStyle(CloudTheme.muted)

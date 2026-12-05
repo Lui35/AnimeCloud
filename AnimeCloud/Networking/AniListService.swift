@@ -220,7 +220,7 @@ final class AniListSyncManager: ObservableObject {
     var isConnected: Bool { account != nil && AniListTokenStore.load() != nil }
     var callbackURL: String { "animecloud://anilist-auth" }
 
-    func connect(library: LibraryStore, catalog: [Anime]) async throws {
+    func connect(library: LibraryStore, catalog: [Anime], loadEpisodes: (Anime) async throws -> [Episode]) async throws {
         let trimmedID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Int(trimmedID) != nil else { throw AniListError.missingClientID }
         status = "Waiting for AniList approval…"
@@ -229,12 +229,13 @@ final class AniListSyncManager: ObservableObject {
         do {
             let viewer = try await client.viewer(token: token)
             setAccount(viewer)
-            try await synchronize(library: library, catalog: catalog, uploadIfDirty: false)
         } catch {
             AniListTokenStore.delete()
             setAccount(nil)
             throw error
         }
+        markDirty()
+        try await synchronize(library: library, catalog: catalog, uploadIfDirty: true, loadEpisodes: loadEpisodes)
     }
 
     func disconnect() {
@@ -261,7 +262,7 @@ final class AniListSyncManager: ObservableObject {
             : "Sync paused • will retry automatically"
     }
 
-    func synchronize(library: LibraryStore, catalog: [Anime], uploadIfDirty: Bool) async throws {
+    func synchronize(library: LibraryStore, catalog: [Anime], uploadIfDirty: Bool, loadEpisodes: (Anime) async throws -> [Episode]) async throws {
         guard let token = AniListTokenStore.load(), !isSyncing else { return }
         isSyncing = true
         defer { isSyncing = false }
@@ -285,12 +286,10 @@ final class AniListSyncManager: ObservableObject {
         isApplyingRemote = false
         persistMappings()
 
-        let baseline = baselineKey(viewer.id)
-        guard defaults.bool(forKey: baseline) else {
-            defaults.set(true, forKey: baseline)
-            defaults.set(false, forKey: dirtyKey(viewer.id))
-            status = "AniList restored • uploads begin after your next change"
-            return
+        try await restoreEpisodeProgress(library: library, candidates: candidates) { anime in
+            let episodes = try await loadEpisodes(anime)
+            guard self.account?.id == viewer.id, AniListTokenStore.load() == token else { throw CancellationError() }
+            return episodes
         }
 
         guard uploadIfDirty, defaults.bool(forKey: dirtyKey(viewer.id)) else {
@@ -316,6 +315,28 @@ final class AniListSyncManager: ObservableObject {
         }
         status = hasPendingChanges ? "Waiting to sync changes" : "Synced just now"
         persistMappings()
+    }
+
+    // Resolve episode IDs in bulk so neither imported progress nor legacy seen IDs need a detail visit.
+    func restoreEpisodeProgress(library: LibraryStore, candidates: [Anime], loadEpisodes: (Anime) async throws -> [Episode]) async throws {
+        let animeIDs = Set(library.libraryCategories.keys).union(library.watchedAnimeIDs)
+            .union(remoteProgress.keys).union(library.recentAnime.map(\.id))
+        var firstError: Error?
+        let titles = candidates.filter { animeIDs.contains($0.id) }
+        for (index, anime) in titles.enumerated() {
+            try Task.checkCancellation()
+            status = "Syncing episode progress \(index + 1) of \(titles.count)…"
+            do {
+                let episodes = try await loadEpisodes(anime)
+                try Task.checkCancellation()
+                applyRemoteProgress(to: anime, episodes: episodes, library: library)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
     }
 
     func applyRemoteProgress(to anime: Anime, episodes: [Episode], library: LibraryStore) {
@@ -386,7 +407,6 @@ final class AniListSyncManager: ObservableObject {
         defaults.set(try? JSONEncoder().encode(remoteProgress), forKey: Self.progressKey)
     }
 
-    private func baselineKey(_ userID: Int) -> String { "anilist.baseline.\(userID)" }
     private func revisionKey(_ userID: Int) -> String { "anilist.revision.\(userID)" }
     private func dirtyKey(_ userID: Int) -> String { "anilist.dirty.\(userID)" }
 }
