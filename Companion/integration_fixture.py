@@ -1,4 +1,5 @@
 """Local-only simulator fixture; no network source downloads or NVIDIA required."""
+import argparse
 import json
 import contextlib
 import io
@@ -9,6 +10,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -16,17 +18,30 @@ from urllib.parse import urlencode
 import companion as pc
 
 
-def main():
+def main(intro_ui=False):
     with tempfile.TemporaryDirectory(prefix='animecloud-fixture-') as temporary:
         root = Path(temporary)
         fixture = root / 'sample.mp4'
-        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
-                        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '18',
-                        '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', str(fixture)], check=True)
+        command = ['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24']
+        if intro_ui:
+            command += ['-t', '72']  # Silent clip isolates the UI test from simulator audio hardware.
+        else:
+            command += ['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '18', '-c:a', 'aac']
+        subprocess.run(command + ['-c:v', 'libx264', '-preset', 'ultrafast', str(fixture)], check=True)
         cert, key, fingerprint, token = pc.saved_identity(root / "pairing")
         app = pc.Companion(shutil.which('ffmpeg'), shutil.which('ffprobe'), root, software=True)
         app.token = token
         app.progressive = True
+        delayed = set()
+        original_segment = pc.Session.segment
+
+        def segment(session, index, *args, **kwargs):
+            if intro_ui and kwargs.get('warming') and session.episode == 'ui-second' and index not in delayed:
+                delayed.add(index)
+                print(f'Delaying cold intro transfer for section {index}', flush=True)
+                time.sleep(7)
+            return original_segment(session, index, *args, **kwargs)
+
         api = ThreadingHTTPServer(('127.0.0.1', 47991), pc.Handler)
         api.app = app
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -80,7 +95,7 @@ def main():
             yield Response(), source, Connection()
 
         control = ThreadingHTTPServer(('127.0.0.1', 47990), Control)
-        with patch.object(pc, 'public_source', side_effect=validate), patch.object(pc, 'source_request', side_effect=source_request), patch.object(pc, 'download_source', side_effect=download), patch.object(pc.Companion, 'check_space'):
+        with patch.object(pc, 'public_source', side_effect=validate), patch.object(pc, 'source_request', side_effect=source_request), patch.object(pc, 'download_source', side_effect=download), patch.object(pc.Companion, 'check_space'), patch.object(pc.Session, 'segment', segment):
             threading.Thread(target=api.serve_forever, daemon=True).start()
             print('Local simulator fixture ready (software transport test only).', flush=True)
             try:
@@ -96,4 +111,6 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--intro-ui", action="store_true")
+    main(parser.parse_args().intro_ui)
