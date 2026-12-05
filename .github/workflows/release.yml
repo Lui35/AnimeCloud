@@ -102,11 +102,13 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
           IPA_PATH: Build/Unsigned/AnimeCloud-${{ steps.release.outputs.tag }}-unsigned.ipa
           RELEASE_NOTES: |
-            AniList now syncs library statuses and watched-episode progress when you connect, without opening each anime. Existing connections can use You → AniList sync → Sync AniList now to run the complete sync.
+            Improve full-library AniList sync after connecting or tapping Sync AniList now. Anime Cloud uploads its watched-episode progress and supported library statuses to AniList after downloading and merging existing AniList data.
 
-            Sync downloads AniList first, resolves episode records across your library, then uploads merged local statuses and progress. Ambiguous title matches are skipped and Favorites remain local. Progress is shown while titles are processed.
+            Rate-limited requests now wait for AniList's retry interval and retry up to twice. Titles whose remote status and progress already match are not uploaded again. Episode synchronization fetches only episode records, avoiding an unrelated extra-metadata request.
 
-            This is a phone-side update; the existing Windows companion remains compatible. Live AniList account synchronization has not been verified. Download the unsigned IPA for LiveContainer or another compatible sideloading tool, and verify it with the SHA-256 checksum.
+            Failed syncs now show the actual error inside the AniList screen with a warning icon. Successful syncs explicitly confirm library and episode progress. A live account sync has not been verified, and the earlier generic paused screenshot did not identify its exact cause.
+
+            This phone-side update is compatible with the existing Windows companion. Refresh the LiveContainer source to install the unsigned IPA. Check the SHA-256 checksum after downloading.
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${IPA_PATH}" "${IPA_PATH}.sha256" Build/Unsigned/source.json Build/Unsigned/AnimeCloud-HomePC.zip Build/Unsigned/AnimeCloud-HomePC.zip.sha256 --clobber

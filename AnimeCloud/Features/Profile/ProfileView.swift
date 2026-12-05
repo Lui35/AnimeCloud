@@ -256,10 +256,16 @@ private struct AniListSetupView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Automatic sync").font(.headline)
                     Text(sync.status).font(.caption).foregroundStyle(CloudTheme.muted)
+                    if let error = sync.lastError {
+                        Text(error).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer()
                 if sync.isSyncing { ProgressView() }
-                else { Image(systemName: "checkmark.seal.fill").foregroundStyle(CloudTheme.cyan) }
+                else if sync.lastError != nil {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        .accessibilityLabel("Sync failed")
+                } else { Image(systemName: "checkmark.seal.fill").foregroundStyle(CloudTheme.cyan) }
             }.padding(16)
             Divider().overlay(Color.white.opacity(0.08))
             Button { Task { await model.syncAniListNow() } } label: {

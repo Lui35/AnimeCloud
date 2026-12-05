@@ -108,6 +108,10 @@ actor LegacyAPI {
         try await decode(APIEnvelope<[NamedValue]>.self, command: command).result
     }
 
+    func animeEpisodes(id: String) async throws -> [Episode] {
+        try await decode(DetailEnvelope.self, command: .getAnimeDetails, fields: ["animeID": id]).result
+    }
+
     func animeDetail(id: String, forceRefresh: Bool = false) async throws -> AnimeDetail {
         async let primary = decode(DetailEnvelope.self, command: .getAnimeDetails, fields: ["animeID": id], forceRefresh: forceRefresh)
         async let more = decode(APIEnvelope<[AnimeMoreDetails]>.self, command: .getAnimeMoreDetails, fields: ["animeID": id], forceRefresh: forceRefresh)

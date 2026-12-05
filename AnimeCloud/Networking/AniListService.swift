@@ -167,15 +167,28 @@ struct AniListClient: Sendable {
         if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         request.httpBody = try JSONSerialization.data(withJSONObject: ["query": query, "variables": variables])
 
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw AniListError.invalidResponse }
-        let envelope = try JSONDecoder().decode(GraphQLResponse<T>.self, from: data)
-        if let error = envelope.errors?.first { throw AniListError.graphQL(error.message) }
-        guard (200..<300).contains(http.statusCode), let value = envelope.data else {
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw AniListError.invalidResponse }
+            // Rate-limit responses may be HTML; handle HTTP status before decoding GraphQL.
             if http.statusCode == 401 { throw AniListError.expiredSession }
-            throw AniListError.server(http.statusCode)
+            if http.statusCode == 429 {
+                guard !token.isEmpty, attempt < 2 else { throw AniListError.server(429) }
+                let resetDelay = http.value(forHTTPHeaderField: "X-RateLimit-Reset")
+                    .flatMap(Double.init).map { $0 - Date().timeIntervalSince1970 }
+                let delay = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? resetDelay ?? 60
+                guard delay.isFinite, delay <= 120 else { throw AniListError.server(429) }
+                try await Task.sleep(for: .seconds(max(0, delay)))
+                continue
+            }
+            guard (200..<300).contains(http.statusCode) else { throw AniListError.server(http.statusCode) }
+            let envelope = try JSONDecoder().decode(GraphQLResponse<T>.self, from: data)
+            if let error = envelope.errors?.first { throw AniListError.graphQL(error.message) }
+            guard let value = envelope.data else { throw AniListError.invalidResponse }
+            return value
         }
-        return value
+        throw AniListError.server(429)
     }
 }
 
@@ -190,6 +203,7 @@ final class AniListSyncManager: ObservableObject {
     @Published private(set) var account: AniListAccount?
     @Published private(set) var isSyncing = false
     @Published private(set) var status = "Not connected"
+    @Published private(set) var lastError: String?
     @Published var clientID: String {
         didSet { defaults.set(clientID.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.clientIDKey) }
     }
@@ -242,6 +256,7 @@ final class AniListSyncManager: ObservableObject {
         AniListTokenStore.delete()
         setAccount(nil)
         status = "Not connected"
+        lastError = nil
     }
 
     var hasPendingChanges: Bool {
@@ -257,9 +272,8 @@ final class AniListSyncManager: ObservableObject {
     }
 
     func noteSyncFailure(_ error: Error) {
-        status = error is CancellationError
-            ? "Sync cancelled"
-            : "Sync paused • will retry automatically"
+        lastError = error is CancellationError ? nil : error.localizedDescription
+        status = error is CancellationError ? "Sync cancelled" : "Sync paused • \(status)"
     }
 
     func synchronize(library: LibraryStore, catalog: [Anime], uploadIfDirty: Bool, loadEpisodes: (Anime) async throws -> [Episode]) async throws {
@@ -267,6 +281,7 @@ final class AniListSyncManager: ObservableObject {
         isSyncing = true
         defer { isSyncing = false }
 
+        lastError = nil
         status = "Downloading AniList library…"
         let viewer = try await client.viewer(token: token)
         setAccount(viewer)
@@ -293,7 +308,7 @@ final class AniListSyncManager: ObservableObject {
         }
 
         guard uploadIfDirty, defaults.bool(forKey: dirtyKey(viewer.id)) else {
-            status = "Synced just now"
+            status = "Library and episode progress synced"
             return
         }
 
@@ -301,19 +316,23 @@ final class AniListSyncManager: ObservableObject {
         status = "Uploading Anime Cloud progress…"
         let known = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
         let animeIDs = Set(library.libraryCategories.keys).union(library.watchedAnimeIDs)
-        for animeID in animeIDs.sorted() {
+        let remoteEntries = Dictionary(uniqueKeysWithValues: entries.map { ($0.mediaId, $0) })
+        for (index, animeID) in animeIDs.sorted().enumerated() {
+            status = "Uploading title \(index + 1) of \(animeIDs.count)…"
             guard let anime = known[animeID] else { continue }
             let progress = library.highestWatchedEpisode(forAnimeID: animeID)
             let category = library.category(for: anime)
             guard let status = category?.aniListStatus ?? (progress == nil ? nil : .current) else { continue }
             guard let mediaID = try await mediaID(for: anime, token: token) else { continue }
+            if let remote = remoteEntries[mediaID], remote.status == status,
+               progress == nil || progress == remote.progress { continue }
             try await client.save(mediaID: mediaID, status: status, progress: progress, token: token)
         }
         guard account?.id == viewer.id, AniListTokenStore.load() == token else { return }
         if defaults.integer(forKey: revisionKey(viewer.id)) == revision {
             defaults.set(false, forKey: dirtyKey(viewer.id))
         }
-        status = hasPendingChanges ? "Waiting to sync changes" : "Synced just now"
+        status = hasPendingChanges ? "Waiting to sync changes" : "Library and episode progress synced"
         persistMappings()
     }
 
@@ -506,6 +525,7 @@ enum AniListError: LocalizedError {
         case .couldNotStartAuthentication: "The AniList sign-in window could not be opened."
         case .invalidResponse: "AniList returned an invalid response."
         case .expiredSession: "Your AniList authorization expired. Disconnect and connect again."
+        case .server(429): "AniList is limiting requests. Please try syncing again in a minute."
         case .server(let code): "AniList returned server error \(code)."
         case .graphQL(let message): "AniList: \(message)"
         case .keychain: "The AniList authorization could not be saved securely on this device."

@@ -177,7 +177,7 @@ final class AppModel: ObservableObject {
         await loadCatalog()
         do {
             try await aniList.connect(library: library, catalog: knownAnime) { anime in
-                try await self.api.animeDetail(id: anime.id).episodes
+                try await self.api.animeEpisodes(id: anime.id)
             }
             message = AppMessage(
                 title: "AniList connected",
@@ -244,7 +244,7 @@ final class AppModel: ObservableObject {
         await loadCatalog()
         do {
             try await aniList.synchronize(library: library, catalog: knownAnime, uploadIfDirty: uploadIfDirty) { anime in
-                try await self.api.animeDetail(id: anime.id).episodes
+                try await self.api.animeEpisodes(id: anime.id)
             }
             if showResult {
                 message = AppMessage(

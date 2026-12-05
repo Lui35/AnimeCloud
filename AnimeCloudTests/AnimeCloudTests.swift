@@ -882,6 +882,58 @@ final class AnimeCloudTests: XCTestCase {
         XCTAssertFalse(sync.hasPendingChanges, "Restoring episode context must not schedule another AniList sync")
     }
 
+    func testAniListRetriesRateLimitBeforeDecodingResponse() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [AniListRateLimitFixture.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        AniListRateLimitFixture.requests = 0
+        AniListRateLimitFixture.alwaysLimited = false
+        let viewer = try await AniListClient(session: session).viewer(token: "fixture")
+        XCTAssertEqual(viewer.name, "Fixture")
+        XCTAssertEqual(AniListRateLimitFixture.requests, 2)
+    }
+
+    func testUnauthenticatedAniListLookupDoesNotWaitForRateLimit() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [AniListRateLimitFixture.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        AniListRateLimitFixture.requests = 0
+        AniListRateLimitFixture.alwaysLimited = true
+        do {
+            _ = try await AniListClient(session: session).media(id: 35)
+            XCTFail("Optional lookups should fail quickly when rate limited")
+        } catch AniListError.server(429) {
+            XCTAssertEqual(AniListRateLimitFixture.requests, 1)
+        }
+    }
+
+    func testAniListStopsAfterRepeatedRateLimits() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [AniListRateLimitFixture.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        AniListRateLimitFixture.requests = 0
+        AniListRateLimitFixture.alwaysLimited = true
+        do {
+            _ = try await AniListClient(session: session).viewer(token: "fixture")
+            XCTFail("Repeated rate limits must surface an error")
+        } catch AniListError.server(429) {
+            XCTAssertEqual(AniListRateLimitFixture.requests, 3)
+        }
+    }
+
+    @MainActor
+    func testAniListFailureStatusExplainsCause() {
+        let suiteName = "AnimeCloudTests.aniListFailure.\(UUID())"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let sync = AniListSyncManager(defaults: defaults)
+        sync.noteSyncFailure(AniListError.server(429))
+        XCTAssertTrue(sync.lastError?.contains("limiting requests") == true)
+    }
+
     func testAniListStatusAndConservativeTitleNormalization() {
         XCTAssertEqual(AniListStatus.current.libraryCategory, .watchingNow)
         XCTAssertEqual(AniListStatus.planning.libraryCategory, .watchLater)
@@ -1684,6 +1736,24 @@ private final class DownloadCatalogFixtureProtocol: URLProtocol {
         let body = #"{"result":[{"id":"3","name":"Episode 3"},{"id":"2","name":"Episode 2","filer":"1"},{"id":"1","name":"Episode 1"}]}"#
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+private final class AniListRateLimitFixture: URLProtocol {
+    nonisolated(unsafe) static var requests = 0
+    nonisolated(unsafe) static var alwaysLimited = false
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.requests += 1
+        let limited = Self.alwaysLimited || Self.requests == 1
+        let response = HTTPURLResponse(url: request.url!, statusCode: limited ? 429 : 200,
+                                       httpVersion: nil, headerFields: ["Retry-After": "0"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        let body = limited ? "Rate limited" : #"{"data":{"Viewer":{"id":35,"name":"Fixture"}}}"#
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
