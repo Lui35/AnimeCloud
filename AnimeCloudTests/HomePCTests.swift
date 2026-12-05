@@ -181,8 +181,9 @@ final class HomePCTests: XCTestCase {
         let body = try await URLSession.shared.data(from: segment).0
         XCTAssertEqual(body, Data("prepared-video".utf8))
         XCTAssertEqual(IntroMediaProtocol.paths.count, count, "The skip target must already be on the phone")
-        XCTAssertTrue(IntroMediaProtocol.paths.contains { $0.hasSuffix("/intro/1.ts") })
-        XCTAssertTrue(IntroMediaProtocol.paths.contains { $0.hasSuffix("/intro/2.ts") })
+        XCTAssertEqual(IntroMediaProtocol.paths.filter { $0.hasSuffix("/intro/1.ts") }.count, 1)
+        XCTAssertEqual(IntroMediaProtocol.paths.filter { $0.hasSuffix("/intro/2.ts") }.count, 3,
+            "Retry a timeout and a busy response for the second section without discarding the first")
         bridge.stop()
         do { try await bridge.prepareIntroSeek(at: 8); XCTFail("Closed bridge must not warm more video") }
         catch { XCTAssertEqual(IntroMediaProtocol.paths.count, count) }
@@ -686,12 +687,21 @@ private final class IntroMediaProtocol: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let path = request.url!.path
-        Self.lock.withLock { Self.recorded.append(path) }
+        let attempt = Self.lock.withLock {
+            Self.recorded.append(path)
+            return Self.recorded.filter { $0 == path }.count
+        }
+        if path.hasSuffix("/intro/2.ts"), attempt == 1 {
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        }
+        let waiting = path.hasSuffix("/intro/2.ts") && attempt == 2
         let body: String, mime: String
         if path == "/v1/status" { body = #"{"introSeekPreparation":true}"#; mime = "application/json" }
+        else if waiting { body = #"{"status":"waiting"}"#; mime = "application/json" }
         else if path.contains("/intro/") { body = "prepared-video"; mime = "video/mp2t" }
         else { body = #"{"duration":18,"segmentSeconds":6}"#; mime = "application/json" }
-        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type":mime])!
+        let response = HTTPURLResponse(url: request.url!, statusCode: waiting ? 202 : 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type":mime])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)

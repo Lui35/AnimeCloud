@@ -199,8 +199,10 @@ class CompanionTests(unittest.TestCase):
             self.assertFalse(session.warm_has_headroom())
             with self.assertRaises(pc.WarmBusy): session.segment(7, warming=True)
             session.prefetch_anchor, session.prefetch_ready = 0, True
-            for index in (1, 2, 3): (session.stream_directory / f'{index}.ts').write_bytes(b'cached')
-            self.assertTrue(session.warm_has_headroom())
+            (session.stream_directory / '1.ts').write_bytes(b'cached')
+            with self.assertRaises(pc.WarmBusy): session.segment(7, warming=True)
+            (session.stream_directory / '2.ts').write_bytes(b'cached')
+            self.assertTrue(session.warm_has_headroom(), 'Intro warming must not wait for the rolling third section')
             original_popen = subprocess.Popen
             processes = []
             def popen(*args, **kwargs):

@@ -617,7 +617,8 @@ class Session:
         anchor = self.prefetch_anchor
         if anchor is None or not self.prefetch_ready:
             return False
-        following = min(3, math.ceil(self.duration / self.segment_seconds - 1e-9) - anchor - 1)
+        # Leave one look-ahead slot for the intro when playback is already two sections ahead.
+        following = min(PREFETCH_SECTIONS - 1, math.ceil(self.duration / self.segment_seconds - 1e-9) - anchor - 1)
         return following > 0 and all((self.stream_directory / f'{index}.ts').exists()
             for index in range(anchor + 1, anchor + 1 + following))
 
@@ -722,7 +723,8 @@ class Session:
                     else:
                         video.replace(temporary)
                     temporary.replace(target)
-                    LOGGER.info('[%s] Section %s ready in %.2fs.', self.id[:8], index, time.monotonic() - render_started)
+                    LOGGER.info('[%s] %s %s ready in %.2fs.', self.id[:8],
+                                'Intro section' if warming else 'Section', index, time.monotonic() - render_started)
                 except (subprocess.SubprocessError, OSError) as error:
                     temporary.unlink(missing_ok=True)
                     if self.cancelled.is_set() or (exporting and self.export_cancelled.is_set()):

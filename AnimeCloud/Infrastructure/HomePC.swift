@@ -169,14 +169,18 @@ final class HomePCClient: @unchecked Sendable {
             do {
                 return try await request(path, timeout: min(25, remaining))
             } catch {
-                let network = error as NSError
-                guard attempt == 0, network.domain == NSURLErrorDomain,
-                      [NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
-                       NSURLErrorNetworkConnectionLost, NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet].contains(network.code) else { throw error }
+                guard attempt == 0, Self.isTransientMediaError(error) else { throw error }
                 try await Task.sleep(for: .milliseconds(200))
             }
         }
         throw URLError(.timedOut)
+    }
+
+    static func isTransientMediaError(_ error: Error) -> Bool {
+        let network = error as NSError
+        return network.domain == NSURLErrorDomain &&
+            [NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
+             NSURLErrorNetworkConnectionLost, NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet].contains(network.code)
     }
 
     func request(_ path: String, method: String = "GET", body: [String: String]? = nil, timeout: TimeInterval = 120) async throws -> (Data, String) {
@@ -512,7 +516,7 @@ final class HomePCMediaBridge: @unchecked Sendable {
         }
         let first = Int(time / seconds)
         let count = Int(ceil(duration / seconds))
-        let deadline = ProcessInfo.processInfo.systemUptime + 60
+        let deadline = ProcessInfo.processInfo.systemUptime + min(300, max(180, time))
         var prepared = [String: Data]()
         var bytes = 0
         for index in first..<min(first + 2, count) {
@@ -521,7 +525,13 @@ final class HomePCMediaBridge: @unchecked Sendable {
                 guard !errorLock.withLock({ stopped }) else { throw CancellationError() }
                 let remaining = deadline - ProcessInfo.processInfo.systemUptime
                 guard remaining > 0 else { throw HomePCError.message("Post-intro video is not ready yet.") }
-                let (body, kind) = try await client.request("/v1/sessions/\(sessionID)/intro/\(index).ts", timeout: min(20, remaining))
+                let body: Data, kind: String
+                do {
+                    (body, kind) = try await client.request("/v1/sessions/\(sessionID)/intro/\(index).ts", timeout: min(25, remaining))
+                } catch where HomePCClient.isTransientMediaError(error) {
+                    try await Task.sleep(for: .seconds(1))
+                    continue
+                }
                 if kind.hasPrefix("video/mp2t") {
                     bytes += body.count
                     guard !body.isEmpty, bytes <= 80 * 1024 * 1024 else {
